@@ -28,8 +28,9 @@ A bot turn that is **waiting on a tool call counts as active**, and a single She
 1. Start your jobs detached (`setsid nohup …`) and register each one in `~/.keepalive/jobs/`.
 2. Run **one** global watcher subagent at **low effort**, outside your main chat so it never blocks you.
 3. Each turn, the watcher makes one Shell call: a bash loop that checks every 5 seconds whether the jobs are done, for about 12 minutes, then returns.
-4. Repeat until every job is done or a hard deadline passes. A lock file makes sure only one watcher runs per account, no matter how many bots start jobs.
+4. Repeat until every job is done or a hard deadline passes. A **boot-aware lock file** (`<boot_id> <unix_ts>`) makes sure only one watcher runs per account and immediately detects stale locks left over after a VM reboot/recreate (where snapshot restore refreshes file `mtime`).
 5. Grok Bot stops background subagents after 50 minutes, so the watcher runs as a relay: each leg does at most 3 waits (about 39 minutes), exits cleanly, and the main chat starts the next leg.
+6. **Reboot & relay-drop self-healing:** `bot-keepalive` prevents 5-minute idle *suspension*, not platform *VM reboots/recreates* (runtime rollouts, maintenance). For 7×24 services, pair it with one lightweight server-side Routine every 15–30 minutes running [`scripts/check-and-heal.sh`](skills/bot-keepalive/scripts/check-and-heal.sh): if everything is healthy it exits silently; if the VM rebooted or a relay dropped, it restarts the service, clears the stale lock, and calls `WakeParent` so the main chat resumes the watcher relay.
 
 Jobs on remote compute (Kaggle, Colab) and waits for a quota reset don't need a watcher at all: a one-off routine at the expected finish time, plus an hourly fallback routine that deletes itself, is enough. For jobs over 2 hours, prefer that or remote compute, since every relay leg also wakes the main chat.
 
@@ -40,6 +41,7 @@ The 5-second polling happens inside bash, not in the model. The agent only wakes
 | | Routine every 5 min | bot-keepalive |
 |---|---|---|
 | Keeps the computer awake | No, still freezes between runs | Yes |
+| Recovers after VM reboot | Manual / partial | Yes (with 15–30m self-heal Routine) |
 | Timing | Drifts, up to 15 to 30 min | Steady, ~13 min per turn |
 | Work per wake-up | New bot, re-reads context, several turns | One turn, one tool call |
 | Model effort | Whatever the routine uses | Low |
@@ -52,24 +54,27 @@ For a paid plan, that's small change.
 Send your Grok Bot this link and ask it to save it as a skill:
 
 ```
-https://github.com/realTaki/bot-keepalive/blob/main/skills/bot-keepalive/SKILL.md
+https://github.com/847850277/bot-keepalive/blob/main/skills/bot-keepalive/SKILL.md
 ```
 
 Every bot on your account can then use it. Next time you start a long job, tell the bot to "keep the computer awake with bot-keepalive until it finishes".
 
-The full method, loop and rules are in [`SKILL.md`](skills/bot-keepalive/SKILL.md).
+The full method, loop, reboot self-healing setup, and rules are in [`SKILL.md`](skills/bot-keepalive/SKILL.md).
 
 ---
 
 ## 中文说明
 
-**Grok Bot 云电脑防休眠，最省 Token 的做法。** 一个 low effort 的 subagent，大约每 13 分钟一次 tool call，我们自己实测一天额外开销约 180 万 Token 额度。
+**Grok Bot 云电脑防休眠 + 重启自愈，最省 Token 的做法。** 一个 low effort 的 subagent，大约每 13 分钟一次 tool call，我们自己实测一天额外开销约 180 万 Token 额度。
 
-**问题。** Grok Bot 闲置约 5 分钟就休眠，但“闲置”定义得太宽：没有 agent 在对话、你也没开远程桌面，就算闲置，哪怕后台开着一堆任务在跑。整台机器冻住，`nohup`、`tmux` 也一起停。打狗、监控、管服务器集群、ML 任务监控和调度都很难用。
+**问题。** Grok Bot 闲置约 5 分钟就休眠，但“闲置”定义得太宽：没有 agent 在对话、你也没开远程桌面，就算闲置，哪怕后台开着一堆任务在跑。整台机器冻住，`nohup`、`tmux` 也一起停。此外，当平台推送运行时更新或维护节点时，云电脑可能被**整机重建/重启**，所有内存态进程和 watcher 都会被清空。
 
-**Routine 为什么不行。** Routine 最短 5 分钟一次，跟休眠时间一样；而且不准时，高峰期误差能到 15 到 30 分钟。所以就算 5 分钟一次，电脑还是反复休眠，任务挂掉，修复重启还要额外花 Token。每次 Routine 都是一个新 bot，要从头读上下文、跑好几个 turn 才结束。
+**Routine 为什么单独不行。** Routine 最短 5 分钟一次，跟休眠时间一样；而且不准时，高峰期误差能到 15 到 30 分钟。所以就算 5 分钟一次，电脑还是反复休眠，任务挂掉，修复重启还要额外花 Token。每次 Routine 都是一个新 bot，要从头读上下文、跑好几个 turn 才结束。
 
-**解法。** 等待 tool call 返回的 turn 算活跃，单次 Shell 调用最长能阻塞 13 分钟。所以长任务脱离会话启动并登记到 `~/.keepalive/jobs/`，再开**一个**全局 low effort 守护 subagent（不阻塞你正常对话）：每个 turn 只执行一条 bash 命令，在命令里每 5 秒检查一次任务，约 12 分钟返回一次，直到全部完成或到截止时间。锁文件保证整个账号只有一个守护。后台 subagent 最多跑 50 分钟就会被平台停掉，所以守护按接力跑：每一棒最多 3 轮（约 39 分钟），干净退出，主会话开下一棒。Kaggle、Colab 这类远端任务和等额度重置不用守护，用预计完成时刻的一次性 Routine 加每小时自删的兜底 Routine 盯就行；超过 2 小时的任务优先这么做。
+**解法（保活 + 服务端 Routine 自愈双保险）。**
+- **防休眠：** 等待 tool call 返回的 turn 算活跃，单次 Shell 调用最长能阻塞 13 分钟。长任务脱离会话启动并登记到 `~/.keepalive/jobs/`，再开**一个**全局 low effort 守护 subagent（不阻塞你正常对话）：每个 turn 只执行一条 bash 命令，在命令里每 5 秒检查一次任务并向 `~/.keepalive/watcher.lock` 写入 `<boot_id> <unix_ts>`，约 12 分钟返回一次，直到全部完成或到截止时间。写入 `boot_id` 可以彻底避免云电脑重建后快照恢复把锁文件 `mtime` 刷新成“假鲜活”的问题。后台 subagent 最多跑 50 分钟就会被平台停掉，所以守护按接力跑：每一棒最多 3 轮（约 39 分钟），干净退出，主会话开下一棒。
+- **防重启/防掉棒：** 对于 7×24 常驻服务，再配一个每 15~30 分钟一次的服务端 Routine，每次只执行 [`scripts/check-and-heal.sh`](skills/bot-keepalive/scripts/check-and-heal.sh)。正常时静默退出几乎不花 Token；一旦云电脑被平台重启或接力掉棒，脚本自动拉起业务进程、清理旧 `boot_id` 锁，Routine 调用 `WakeParent` 唤醒主会话立即续上 `bot-keepalive` 接力。
+- Kaggle、Colab 这类远端任务和等额度重置不用守护，用预计完成时刻的一次性 Routine 加每小时自删的兜底 Routine 盯就行；超过 2 小时的任务优先这么做。
 
 **安装。** 把上面那个 `SKILL.md` 链接发给你的 Grok Bot，让它存成技能就行。
 

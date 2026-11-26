@@ -30,36 +30,45 @@ Start the job so it survives the bot's turn ending, then register it in one shar
 ```bash
 mkdir -p ~/.keepalive/jobs ~/.keepalive/ended
 cd /path/to/job
-setsid nohup bash -c '<your command>; touch DONE' > run.log 2>&1 < /dev/null &
+setsid nohup bash -c '<your command> && touch DONE || touch FAILED' > run.log 2>&1 < /dev/null &
 echo "$! $(pwd)" > ~/.keepalive/jobs/<job-name>
 ```
 
 Each registry file holds `<PID> <job dir>`. A job counts as finished once `DONE` exists in its
-folder or its PID is gone.
+folder or its PID is gone. For always-on services with a restart script (e.g. `start.sh`), verify
+`/proc/$pid/cmdline` rather than relying on `kill -0 "$pid"` alone, so post-reboot PID reuse cannot
+trick the script into thinking a dead service is already running.
 
-## 2. Make the job suspension-safe
+## 2. Make the job suspension-safe and reboot-safe
 - Measure timeouts in run time, not wall-clock time. A monotonic clock or the process's own CPU
   time works. Otherwise a long freeze looks like a hang and kills the job.
-- Checkpoint regularly so a crash or freeze costs little.
+- Checkpoint regularly so a crash, freeze, or VM rebuild costs little.
+- Cap or rotate log files (e.g. rotate above 10 MB) so long-running jobs never fill the disk.
 
 ## 3. Run one watcher for the whole computer
 All of a user's bots share the same cloud computer, so one watcher covers every job on it.
-Before starting one, check `~/.keepalive/watcher.lock`. If it exists and was updated in the last
-15 minutes, a watcher is already running: register the new job and stop there. The running
-watcher picks it up.
+Before starting one, check `~/.keepalive/watcher.lock`:
+- A watcher is alive **only** if `~/.keepalive/watcher.lock` exists, its recorded `boot_id` matches
+  `/proc/sys/kernel/random/boot_id`, and its timestamp is within the last **3 minutes (180s)**
+  (for a legacy 0-byte lock file, confirm its `mtime` advances within 7 seconds).
+- If alive: register the new job and stop there. The running watcher picks it up.
+- If missing, from a previous `boot_id` (VM reboot/recreate), or older than 180s: delete the stale
+  lock and start a new watcher.
 
 Otherwise, start a background executor subagent at low effort. Tell it the hard deadline (an
 absolute time), that it only reads and never modifies anything, and to repeat this loop **at
 most 3 times**:
 
 1. Run one foreground Shell command with `block_until_ms` set to `760000` (the per-call limit is
-   13 minutes). The command refreshes the lock, polls every 5 seconds, and returns early once
-   nothing is running:
+   13 minutes). The command writes `<boot_id> <unix_ts>` into the lock (immune to snapshot-restore
+   `mtime` spoofing after VM reboots), polls every 5 seconds, and returns early once nothing is
+   running:
    ```bash
+   BOOT_ID=$(cat /proc/sys/kernel/random/boot_id)
    alive() { for f in ~/.keepalive/jobs/*; do [ -e "$f" ] || continue; read pid dir < "$f"
      if [ -f "$dir/DONE" ] || ! kill -0 "$pid" 2>/dev/null; then mv "$f" ~/.keepalive/ended/; else echo 1; fi
    done; }
-   for i in $(seq 1 144); do touch ~/.keepalive/watcher.lock; [ -z "$(alive)" ] && break; sleep 5; done
+   for i in $(seq 1 144); do printf '%s %s\n' "$BOOT_ID" "$(date +%s)" > ~/.keepalive/watcher.lock; [ -z "$(alive)" ] && break; sleep 5; done
    date; ls ~/.keepalive/jobs ~/.keepalive/ended
    ```
 2. If jobs are still running, the deadline hasn't passed, and fewer than 3 waits are done,
@@ -95,6 +104,25 @@ so they need no watcher.
   what the routines call.
 - Waiting for a quota reset (such as a weekly GPU quota) works the same way: a one-off routine at
   the reset time starts the next step.
+
+## 6. Reboot & relay-drop self-healing with a server-side Routine
+`bot-keepalive` prevents 5-minute idle **suspension**, but cannot prevent platform **VM reboots /
+recreates** (runtime rollouts, host maintenance) or dropped relay legs. For always-on local
+services, pair `bot-keepalive` with **one** lightweight server-side **Routine** every **15–30
+minutes** (explicitly 7×24 if continuous coverage is required):
+
+1. Have the Routine run a single idempotent check-and-heal helper script (see
+   `scripts/check-and-heal.sh`).
+2. The script checks that the registered service is genuinely alive (matching `/proc/$pid/cmdline`
+   to defeat post-reboot PID reuse), runs its `start.sh` if it died after a VM reboot, and verifies
+   `~/.keepalive/watcher.lock` matches the current `/proc/sys/kernel/random/boot_id` and was updated
+   within 180 seconds.
+3. If the script prints `"action":"NONE"` (exit 0), the Routine finishes **silently** without
+   messaging anyone or calling `WakeParent`.
+4. If the script prints `"action":"WAKE_PARENT"` (exit 1), the Routine calls **`WakeParent`** with
+   the JSON output, telling this main session to immediately start a fresh `bot-keepalive` watcher
+   relay leg. (Never run the watcher directly inside the Routine run, because a Routine run has no
+   parent session to catch `RELAY`.)
 
 ## Notes
 - If the watcher stalls or repeats itself, stop it and start a fresh one. The jobs keep running
