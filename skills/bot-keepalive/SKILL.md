@@ -105,20 +105,27 @@ so they need no watcher.
 - Waiting for a quota reset (such as a weekly GPU quota) works the same way: a one-off routine at
   the reset time starts the next step.
 
-## 6. Reboot & relay-drop self-healing with a server-side Routine
+## 6. Reboot, relay-drop & dead-tunnel self-healing with a server-side Routine
 `bot-keepalive` prevents 5-minute idle **suspension**, but cannot prevent platform **VM reboots /
-recreates** (runtime rollouts, host maintenance) or dropped relay legs. For always-on local
-services, pair `bot-keepalive` with **one** lightweight server-side **Routine** every **15–30
-minutes** (explicitly 7×24 if continuous coverage is required):
+recreates** (runtime rollouts, host maintenance), dropped relay legs, or **half-open blackholed TCP
+connections** that wedge a long-lived tunnel's HTTP/2 pool while the process itself stays alive. For
+always-on local services, pair `bot-keepalive` with **one** lightweight server-side **Routine**
+every **15–30 minutes** (explicitly 7×24 if continuous coverage is required):
 
 1. Have the Routine run a single idempotent check-and-heal helper script (see
    `scripts/check-and-heal.sh`).
-2. The script checks that the registered service is genuinely alive (matching `/proc/$pid/cmdline`
-   to defeat post-reboot PID reuse), runs its `start.sh` if it died after a VM reboot, and verifies
-   `~/.keepalive/watcher.lock` matches the current `/proc/sys/kernel/random/boot_id` and was updated
-   within 180 seconds.
-3. If the script prints `"action":"NONE"` (exit 0), the Routine finishes **silently** without
-   messaging anyone or calling `WakeParent`.
+2. The script checks three layers:
+   - **Process / VM reboot:** checks that the registered wrapper is genuinely alive (matching
+     `/proc/$pid/cmdline` against post-reboot PID reuse) and runs `START_SCRIPT` if it died.
+   - **Wedged tunnel (optional `LEAF_CMDLINE_EXACT` + `CLI_LOG_LINK`):** if the tunnel has
+     disconnected and is stuck in `Failed before open` loops or half-open `:443` TCP retransmits
+     (`Send-Q > 0`), kills **only** the exact leaf binary PID (never `pkill -f`, leaving the wrapper
+     loop intact) so the wrapper spawns a fresh process and clean socket pool in seconds.
+   - **Watcher lock:** verifies `~/.keepalive/watcher.lock` matches `/proc/sys/kernel/random/boot_id`
+     and was updated within 180 seconds.
+3. If the script prints `"action":"NONE"` (exit 0 — including silent in-place tunnel recycling when
+   the watcher is still alive), the Routine finishes **silently** without messaging anyone or
+   calling `WakeParent`.
 4. If the script prints `"action":"WAKE_PARENT"` (exit 1), the Routine calls **`WakeParent`** with
    the JSON output, telling this main session to immediately start a fresh `bot-keepalive` watcher
    relay leg. (Never run the watcher directly inside the Routine run, because a Routine run has no

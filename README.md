@@ -30,7 +30,10 @@ A bot turn that is **waiting on a tool call counts as active**, and a single She
 3. Each turn, the watcher makes one Shell call: a bash loop that checks every 5 seconds whether the jobs are done, for about 12 minutes, then returns.
 4. Repeat until every job is done or a hard deadline passes. A **boot-aware lock file** (`<boot_id> <unix_ts>`) makes sure only one watcher runs per account and immediately detects stale locks left over after a VM reboot/recreate (where snapshot restore refreshes file `mtime`).
 5. Grok Bot stops background subagents after 50 minutes, so the watcher runs as a relay: each leg does at most 3 waits (about 39 minutes), exits cleanly, and the main chat starts the next leg.
-6. **Reboot & relay-drop self-healing:** `bot-keepalive` prevents 5-minute idle *suspension*, not platform *VM reboots/recreates* (runtime rollouts, maintenance). For 7×24 services, pair it with one lightweight server-side Routine every 15–30 minutes running [`scripts/check-and-heal.sh`](skills/bot-keepalive/scripts/check-and-heal.sh): if everything is healthy it exits silently; if the VM rebooted or a relay dropped, it restarts the service, clears the stale lock, and calls `WakeParent` so the main chat resumes the watcher relay.
+6. **Reboot, relay-drop & dead-tunnel self-healing:** `bot-keepalive` prevents 5-minute idle *suspension*, not platform *VM reboots/recreates* or *half-open blackholed TCP sockets* that wedge a long-running tunnel's HTTP/2 pool while its process stays alive. For 7×24 services, pair it with one lightweight server-side Routine every 15–30 minutes running [`scripts/check-and-heal.sh`](skills/bot-keepalive/scripts/check-and-heal.sh):
+   - Healthy → exits silently (`action: "NONE"`).
+   - Process alive but tunnel wedged (`Failed before open` loop / stuck `:443` `Send-Q` retransmits) → kills **only** the leaf binary PID so the wrapper loop respawns a fresh socket pool in seconds without disturbing the watcher.
+   - VM rebooted or relay dropped → restarts the wrapper, clears the stale `boot_id` lock, and outputs `action: "WAKE_PARENT"` so the Routine wakes the main chat to resume the watcher relay.
 
 Jobs on remote compute (Kaggle, Colab) and waits for a quota reset don't need a watcher at all: a one-off routine at the expected finish time, plus an hourly fallback routine that deletes itself, is enough. For jobs over 2 hours, prefer that or remote compute, since every relay leg also wakes the main chat.
 
@@ -73,7 +76,10 @@ The full method, loop, reboot self-healing setup, and rules are in [`SKILL.md`](
 
 **解法（保活 + 服务端 Routine 自愈双保险）。**
 - **防休眠：** 等待 tool call 返回的 turn 算活跃，单次 Shell 调用最长能阻塞 13 分钟。长任务脱离会话启动并登记到 `~/.keepalive/jobs/`，再开**一个**全局 low effort 守护 subagent（不阻塞你正常对话）：每个 turn 只执行一条 bash 命令，在命令里每 5 秒检查一次任务并向 `~/.keepalive/watcher.lock` 写入 `<boot_id> <unix_ts>`，约 12 分钟返回一次，直到全部完成或到截止时间。写入 `boot_id` 可以彻底避免云电脑重建后快照恢复把锁文件 `mtime` 刷新成“假鲜活”的问题。后台 subagent 最多跑 50 分钟就会被平台停掉，所以守护按接力跑：每一棒最多 3 轮（约 39 分钟），干净退出，主会话开下一棒。
-- **防重启/防掉棒：** 对于 7×24 常驻服务，再配一个每 15~30 分钟一次的服务端 Routine，每次只执行 [`scripts/check-and-heal.sh`](skills/bot-keepalive/scripts/check-and-heal.sh)。正常时静默退出几乎不花 Token；一旦云电脑被平台重启或接力掉棒，脚本自动拉起业务进程、清理旧 `boot_id` 锁，Routine 调用 `WakeParent` 唤醒主会话立即续上 `bot-keepalive` 接力。
+- **防重启 / 防掉棒 / 防假死隧道：** 对于 7×24 常驻服务，再配一个每 15~30 分钟一次的服务端 Routine，每次只执行 [`scripts/check-and-heal.sh`](skills/bot-keepalive/scripts/check-and-heal.sh)：
+  - 正常时静默退出（`action: "NONE"`），几乎不花 Token；
+  - 若进程存活但底层连接池被半开黑洞 TCP 卡死（连续 `Failed before open` 或 `:443` `Send-Q` 高重传），脚本**只精确杀掉最内层业务二进制 PID**（保留外层包装循环和 watcher），5 秒内用全新连接池满血重连；
+  - 一旦云电脑被平台重建或接力掉棒，脚本自动拉起业务包装进程、清理旧 `boot_id` 锁，Routine 调用 `WakeParent` 唤醒主会话立即续上 `bot-keepalive` 接力。
 - Kaggle、Colab 这类远端任务和等额度重置不用守护，用预计完成时刻的一次性 Routine 加每小时自删的兜底 Routine 盯就行；超过 2 小时的任务优先这么做。
 
 **安装。** 把上面那个 `SKILL.md` 链接发给你的 Grok Bot，让它存成技能就行。

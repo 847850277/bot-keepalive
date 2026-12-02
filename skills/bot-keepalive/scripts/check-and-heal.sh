@@ -1,11 +1,20 @@
 #!/bin/bash
-# Reusable health-check & self-heal helper for Grok Bot Routine + bot-keepalive.
+# Reusable 3-layer health-check & self-heal helper for Grok Bot Routine + bot-keepalive:
+#   Layer 1: Wrapper/service process death (e.g. after VM reboot/recreate) -> runs START_SCRIPT
+#   Layer 2: Optional wedged-tunnel detection (process alive, HTTP/2 connection pool stuck on
+#            half-open blackholed TCP sockets) -> kills ONLY the leaf binary PID so wrapper respawns
+#   Layer 3: Boot-aware watcher.lock verification -> clears stale lock & outputs WAKE_PARENT
 #
 # Usage (env vars):
-#   JOB_NAME       Registry name under ~/.keepalive/jobs/ (required)
-#   START_SCRIPT   Idempotent restart script to run if the job is dead (required)
-#   MATCH_PATTERN  Substring expected in /proc/$pid/cmdline to prevent PID-reuse false positives (optional)
-#   STALE_LOCK_SECS Max allowed watcher.lock age in seconds (default: 180)
+#   JOB_NAME                Registry name under ~/.keepalive/jobs/ (required)
+#   START_SCRIPT            Idempotent restart script to run if the wrapper is dead (required)
+#   MATCH_PATTERN           Substring expected in wrapper /proc/$pid/cmdline against PID reuse (optional)
+#   STALE_LOCK_SECS         Max allowed watcher.lock age in seconds (default: 180)
+#   LEAF_CMDLINE_EXACT      Pipe-joined exact argv of leaf binary for dead-tunnel recycling, e.g.
+#                           "agy|remote-control|serve|" (optional; enables Layer 2 when set with CLI_LOG_LINK)
+#   CLI_LOG_LINK            Path to active CLI log / symlink, e.g. "$HOME/.gemini/antigravity-cli/cli.log" (optional)
+#   MAX_RECONNECT_FAILS     Consecutive "Connection status: Failed before open" before recycle (default: 4)
+#   STUCK_RETRANS_THRESHOLD TCP :443 Send-Q>0 retransmit count while disconnected before recycle (default: 6)
 #
 # Output: one-line JSON
 #   Exit 0 -> {"action":"NONE", ...}        (Routine exits silently)
@@ -16,6 +25,11 @@ JOB_NAME="${JOB_NAME:?JOB_NAME is required}"
 START_SCRIPT="${START_SCRIPT:?START_SCRIPT is required}"
 MATCH_PATTERN="${MATCH_PATTERN:-}"
 STALE_LOCK_SECS="${STALE_LOCK_SECS:-180}"
+LEAF_CMDLINE_EXACT="${LEAF_CMDLINE_EXACT:-}"
+CLI_LOG_LINK="${CLI_LOG_LINK:-}"
+MIN_SERVE_AGE_SECS="${MIN_SERVE_AGE_SECS:-90}"
+MAX_RECONNECT_FAILS="${MAX_RECONNECT_FAILS:-4}"
+STUCK_RETRANS_THRESHOLD="${STUCK_RETRANS_THRESHOLD:-6}"
 
 KEEPALIVE_DIR="${HOME}/.keepalive"
 JOB_REG="${KEEPALIVE_DIR}/jobs/${JOB_NAME}"
@@ -34,7 +48,63 @@ is_job_pid_alive() {
   fi
 }
 
-# 1. Verify registered job is alive; auto-heal via START_SCRIPT if dead (e.g., after VM reboot)
+find_leaf_serve_pid() {
+  [ -n "$LEAF_CMDLINE_EXACT" ] || return 1
+  local p cmd
+  for p in /proc/[0-9]*; do
+    p="${p#/proc/}"
+    [ -r "/proc/$p/cmdline" ] || continue
+    cmd=$(tr '\0' '|' < "/proc/$p/cmdline" 2>/dev/null || true)
+    if [ "$cmd" = "$LEAF_CMDLINE_EXACT" ] || [[ "$cmd" == */"$LEAF_CMDLINE_EXACT" ]]; then
+      echo "$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
+max_stuck_retrans_for_pid() {
+  local pid="$1"
+  ss -tnpo '( dport = :443 )' 2>/dev/null | awk -v target="pid=${pid}," '
+    $1 == "ESTAB" && $3 + 0 > 0 && index($0, target) > 0 {
+      if (match($0, /timer:\(on,[^,]+,[0-9]+\)/)) {
+        t = substr($0, RSTART, RLENGTH)
+        sub(/^timer:\(on,[^,]+,/, "", t)
+        sub(/\)$/, "", t)
+        if (t + 0 > max_r) max_r = t + 0
+      }
+    }
+    END { print max_r + 0 }
+  '
+}
+
+inspect_cli_log_tunnel() {
+  local pid="$1" log_file="$2"
+  [ -r "$log_file" ] || { echo "0 unknown 0"; return 0; }
+  awk -v pid_pat="Starting language server process with pid ${pid}" '
+    index($0, pid_pat) > 0 {
+      after = substr($0, index($0, pid_pat) + length(pid_pat), 1)
+      if (after == "" || after ~ /[^0-9]/) pid_matched = 1
+    }
+    /Connection status: Connected/ {
+      state = "connected"
+      fails = 0
+    }
+    /Connection ended due to / || /Connection ended with error:/ || /No inbound traffic from server/ {
+      if (state == "connected") state = "disconnected"
+    }
+    /Connection status: Failed before open/ {
+      state = "disconnected"
+      fails++
+    }
+    END {
+      if (state == "") state = "starting"
+      printf "%d %s %d\n", pid_matched + 0, state, fails + 0
+    }
+  ' "$log_file"
+}
+
+# 1. Verify registered job wrapper is alive; auto-heal via START_SCRIPT if dead (e.g., after VM reboot)
 job_status="ok"
 job_pid=0
 
@@ -65,7 +135,62 @@ if [ "$job_pid" -eq 0 ]; then
   fi
 fi
 
-# 2. Verify watcher.lock (boot_id-aware, immune to post-reboot snapshot-restore mtime spoofing)
+# 2. Optional wedged-tunnel check (kills ONLY leaf binary PID so wrapper respawns fresh sockets)
+tunnel_status="ok"
+serve_pid=0
+
+if [ -n "$LEAF_CMDLINE_EXACT" ] && [ -n "$CLI_LOG_LINK" ] && { [ "$job_status" = "ok" ] || [ "$job_status" = "re_registered" ]; }; then
+  serve_pid=$(find_leaf_serve_pid || echo 0)
+  if [ "$serve_pid" -gt 0 ]; then
+    serve_age=$(ps -o etimes= -p "$serve_pid" 2>/dev/null | tr -d ' ' || echo 0)
+    cli_log=$(readlink -f "$CLI_LOG_LINK" 2>/dev/null || true)
+
+    if [ "${serve_age:-0}" -ge "$MIN_SERVE_AGE_SECS" ] && [ -n "$cli_log" ] && [ -r "$cli_log" ]; then
+      read -r pid_matched conn_state fail_count < <(inspect_cli_log_tunnel "$serve_pid" "$cli_log")
+      stuck_retrans=$(max_stuck_retrans_for_pid "$serve_pid")
+
+      recycle_reason=""
+      if [ "$pid_matched" -eq 1 ]; then
+        if [ "$fail_count" -ge "$MAX_RECONNECT_FAILS" ]; then
+          recycle_reason="failed_before_open=${fail_count}"
+        elif [ "$conn_state" = "disconnected" ] && [ "$stuck_retrans" -ge "$STUCK_RETRANS_THRESHOLD" ]; then
+          recycle_reason="stuck_socket_retrans=${stuck_retrans}"
+        fi
+      fi
+
+      if [ -n "$recycle_reason" ]; then
+        kill -TERM "$serve_pid" 2>/dev/null || true
+        for _ in $(seq 1 16); do
+          kill -0 "$serve_pid" 2>/dev/null || break
+          sleep 0.5
+        done
+        if kill -0 "$serve_pid" 2>/dev/null; then
+          kill -KILL "$serve_pid" 2>/dev/null || true
+        fi
+
+        new_serve_pid=0
+        for _ in $(seq 1 24); do
+          sleep 0.5
+          cand=$(find_leaf_serve_pid || echo 0)
+          if [ "$cand" -gt 0 ] && [ "$cand" -ne "$serve_pid" ]; then
+            new_serve_pid="$cand"
+            break
+          fi
+        done
+
+        if [ "$new_serve_pid" -gt 0 ]; then
+          serve_pid="$new_serve_pid"
+          tunnel_status="recycled"
+        else
+          tunnel_status="recycle_failed"
+          job_status="failed"
+        fi
+      fi
+    fi
+  fi
+fi
+
+# 3. Verify watcher.lock (boot_id-aware, immune to post-reboot snapshot-restore mtime spoofing)
 watcher_status="ok"
 if [ ! -f "$LOCK_FILE" ]; then
   watcher_status="missing"
@@ -86,7 +211,6 @@ else
       watcher_status="ok"
     fi
   else
-    # Legacy 0-byte touch lock: probe 7s to verify mtime advances
     if [ "$lock_age" -gt "$STALE_LOCK_SECS" ]; then
       watcher_status="stale_timeout"
       rm -f "$LOCK_FILE"
@@ -110,11 +234,11 @@ fi
 
 action="NONE"
 exit_code=0
-if [ "$job_status" != "ok" ] || [[ "$watcher_status" != ok* ]]; then
+if [ "$job_status" != "ok" ] || [ "$tunnel_status" = "recycle_failed" ] || [[ "$watcher_status" != ok* ]]; then
   action="WAKE_PARENT"
   exit_code=1
 fi
 
-printf '{"action":"%s","job":"%s","watcher":"%s","job_pid":%s,"boot_id":"%s","uptime_since":"%s"}\n' \
-  "$action" "$job_status" "$watcher_status" "$job_pid" "$CUR_BOOT_ID" "$UPTIME_SINCE"
+printf '{"action":"%s","job":"%s","tunnel":"%s","watcher":"%s","job_pid":%s,"serve_pid":%s,"boot_id":"%s","uptime_since":"%s"}\n' \
+  "$action" "$job_status" "$tunnel_status" "$watcher_status" "$job_pid" "$serve_pid" "$CUR_BOOT_ID" "$UPTIME_SINCE"
 exit "$exit_code"
