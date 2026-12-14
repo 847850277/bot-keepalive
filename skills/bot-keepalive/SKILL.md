@@ -83,6 +83,12 @@ most 3 times**:
 **Relay in the main session:** when a leg replies `RELAY`, start the next leg at once with the
 same prompt and deadline. The work is finished only when a leg sends the final report.
 
+**Keep the main session lean (prevent context snowball):** every 39-minute relay wakes the main
+session (~37 times/day) after prompt cache TTL has expired, so each wake-up is a cold prefill of
+the entire main chat history. For multi-day 7×24 services, use a **dedicated relay-only main
+session** (don't debug or paste logs in it) and **rotate to a fresh empty session every 1–2 days**
+(re-creating the self-heal Routine in the new session so `WakeParent` points to it).
+
 ## 4. Report progress separately
 For progress updates, use a separate hourly routine. The watcher stays silent until it exits.
 Once a watcher is running, drop any frequent "wake-up" routines, since they only add cost.
@@ -105,31 +111,61 @@ so they need no watcher.
 - Waiting for a quota reset (such as a weekly GPU quota) works the same way: a one-off routine at
   the reset time starts the next step.
 
-## 6. Reboot, relay-drop & dead-tunnel self-healing with a server-side Routine
+## 6. Reboot, relay-drop & dead-tunnel self-healing (0-Token Plan A vs. Scheduled Routine)
 `bot-keepalive` prevents 5-minute idle **suspension**, but cannot prevent platform **VM reboots /
 recreates** (runtime rollouts, host maintenance), dropped relay legs, or **half-open blackholed TCP
-connections** that wedge a long-lived tunnel's HTTP/2 pool while the process itself stays alive. For
-always-on local services, pair `bot-keepalive` with **one** lightweight server-side **Routine**
-every **15–30 minutes** (explicitly 7×24 if continuous coverage is required):
+connections** that wedge a long-lived tunnel's HTTP/2 pool while the process itself stays alive.
 
-1. Have the Routine run a single idempotent check-and-heal helper script (see
-   `scripts/check-and-heal.sh`).
-2. The script checks three layers:
-   - **Process / VM reboot:** checks that the registered wrapper is genuinely alive (matching
-     `/proc/$pid/cmdline` against post-reboot PID reuse) and runs `START_SCRIPT` if it died.
-   - **Wedged tunnel (optional `LEAF_CMDLINE_EXACT` + `CLI_LOG_LINK`):** if the tunnel has
-     disconnected and is stuck in `Failed before open` loops or half-open `:443` TCP retransmits
-     (`Send-Q > 0`), kills **only** the exact leaf binary PID (never `pkill -f`, leaving the wrapper
-     loop intact) so the wrapper spawns a fresh process and clean socket pool in seconds.
-   - **Watcher lock:** verifies `~/.keepalive/watcher.lock` matches `/proc/sys/kernel/random/boot_id`
-     and was updated within 180 seconds.
-3. If the script prints `"action":"NONE"` (exit 0 — including silent in-place tunnel recycling when
-   the watcher is still alive), the Routine finishes **silently** without messaging anyone or
-   calling `WakeParent`.
-4. If the script prints `"action":"WAKE_PARENT"` (exit 1), the Routine calls **`WakeParent`** with
-   the JSON output, telling this main session to immediately start a fresh `bot-keepalive` watcher
-   relay leg. (Never run the watcher directly inside the Routine run, because a Routine run has no
-   parent session to catch `RELAY`.)
+### 6A. Recommended (0-Token Steady State): Local Guard + External `frps` Watchdog → Webhook Routine
+Scheduled Routines burn quota even when healthy (every 15 min = 96 fresh bot runs/day ≈ 2.3M–3.1M
+tokens/day, often **more than the watcher itself**). If you have an external VPS running `frps`,
+eliminate scheduled polling completely:
+
+```text
+[Inside Grok Bot Cloud VM]                        [External frps VPS (0 tokens)]
+  ├── Business service (e.g. agy wrapper)
+  ├── frpc (connects to external frps)   <======>   frps + frps-webhook-watchdog.sh (1-min cron)
+  └── local-guard.sh (60s loop, 0 tokens)                 │
+       └─ check-and-heal.sh --local-only                  │ (only when frp stays down >= 3 min)
+          • Layer 1a: restart dead wrapper                ▼ HTTP POST (debounce + cooldown + breaker)
+          • Layer 1b: restart dead frpc          [xAI / Grok Bot Platform Webhook URL]
+          • Layer 2:  recycle wedged leaf PID             │ unfreezes / boots VM
+                                                          ▼
+                                                 [Webhook-triggered Routine]
+                                                   └─ check-and-heal.sh (full mode)
+                                                      └─ WakeParent -> main session resumes watcher
+```
+
+1. **Make `START_SCRIPT` start 3 things idempotently** (detached with `setsid nohup`):
+   - Your service wrapper (registered in `~/.keepalive/jobs/<job-name>`)
+   - `frpc` (connecting to your external `frps`)
+   - `scripts/local-guard.sh` (0-token 60s local loop running `check-and-heal.sh --local-only`;
+     protected by `flock` so duplicate starts are no-ops)
+2. **Create a Webhook-triggered Routine in your relay main session** (no timer schedule):
+   - Instruct the bot: *"Create a routine named `keepalive-webhook-heal` with a **Webhook trigger**
+     (no schedule). On trigger, run `check-and-heal.sh` with my env vars; if `"action":"NONE"`
+     (exit 0), exit silently; if `"action":"WAKE_PARENT"` (exit 1), call `WakeParent` with the
+     JSON output so this main session immediately resumes the `bot-keepalive` relay."*
+   - Copy the **Webhook URL** and **Key / Signing Secret** from the Grok desktop app (shown once).
+3. **Run `scripts/frps-webhook-watchdog.sh` on your external `frps` VPS** (1-min cron):
+   - Put credentials in a `chmod 600` config file (e.g. `/etc/grok-watchdog.env`) with `WEBHOOK_URL`,
+     `WEBHOOK_SECRET` (auto-detects Bearer token vs. `whsec_` Standard Webhooks HMAC), and
+     `PROBE_MODE` (`tcp`, `ssh`, `http`, or `frps_api`).
+   - Built-in safeguards: **debounce** (default 3 consecutive fails), **cooldown** (default 15m),
+     and **circuit breaker** (default 3 consecutive wake attempts + optional `ALERT_CMD`).
+   - Steady-state cost: **0 Grok Bot tokens/day**; Layer 2 wedged-tunnel recovery: **≤ 60s**;
+     VM freeze / reboot recovery: **~1–3 min**.
+
+### 6B. Fallback (No External VPS): Local Guard + Hourly Scheduled Routine
+If you don't have an external VPS:
+1. Still run `scripts/local-guard.sh` inside the cloud VM so Layer 1/2 crashes and wedged tunnels
+   self-heal within **60s for 0 tokens** (without waiting for the next Routine).
+2. Set the server-side scheduled Routine to **every 60 minutes** (not 15 minutes — moving from 15m
+   to 60m cuts Routine burn by 75%, down to ~0.6M–0.8M tokens/day) running `scripts/check-and-heal.sh`:
+   - If `"action":"NONE"` (exit 0), exit **silently** without messaging anyone or calling `WakeParent`.
+   - If `"action":"WAKE_PARENT"` (exit 1), call **`WakeParent`** with the JSON output so the main
+     session restarts the `bot-keepalive` watcher relay leg. (Never run the watcher directly inside
+     a Routine run, because a Routine run has no parent session to catch `RELAY`.)
 
 ## Notes
 - If the watcher stalls or repeats itself, stop it and start a fresh one. The jobs keep running

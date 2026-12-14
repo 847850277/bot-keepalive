@@ -1,29 +1,58 @@
 #!/bin/bash
-# Reusable 3-layer health-check & self-heal helper for Grok Bot Routine + bot-keepalive:
-#   Layer 1: Wrapper/service process death (e.g. after VM reboot/recreate) -> runs START_SCRIPT
-#   Layer 2: Optional wedged-tunnel detection (process alive, HTTP/2 connection pool stuck on
-#            half-open blackholed TCP sockets) -> kills ONLY the leaf binary PID so wrapper respawns
-#   Layer 3: Boot-aware watcher.lock verification -> clears stale lock & outputs WAKE_PARENT
+# Reusable 3-layer health-check & self-heal helper for Grok Bot (Webhook/Routine + local 0-token guard):
+#   Layer 1a: Wrapper/service process death (e.g. after VM reboot/recreate) -> runs START_SCRIPT
+#   Layer 1b: Optional frpc liveness check (FRPC_MATCH_PATTERN) -> runs FRPC_START_SCRIPT (default: START_SCRIPT)
+#   Layer 2:  Optional wedged-tunnel detection (process alive, HTTP/2 connection pool stuck on
+#             half-open blackholed TCP sockets) -> kills ONLY the leaf binary PID so wrapper respawns
+#   Layer 3:  Boot-aware watcher.lock verification -> clears stale lock & outputs WAKE_PARENT
+#             (skipped when --local-only or LOCAL_ONLY=1 is set)
 #
-# Usage (env vars):
+# Usage:
+#   check-and-heal.sh [--local-only]
+#
+# Env vars:
 #   JOB_NAME                Registry name under ~/.keepalive/jobs/ (required)
 #   START_SCRIPT            Idempotent restart script to run if the wrapper is dead (required)
 #   MATCH_PATTERN           Substring expected in wrapper /proc/$pid/cmdline against PID reuse (optional)
+#   FRPC_MATCH_PATTERN      Substring expected in frpc /proc/$pid/cmdline (optional; enables Layer 1b)
+#   FRPC_START_SCRIPT       Idempotent restart script for frpc (optional; defaults to START_SCRIPT)
 #   STALE_LOCK_SECS         Max allowed watcher.lock age in seconds (default: 180)
 #   LEAF_CMDLINE_EXACT      Pipe-joined exact argv of leaf binary for dead-tunnel recycling, e.g.
 #                           "agy|remote-control|serve|" (optional; enables Layer 2 when set with CLI_LOG_LINK)
 #   CLI_LOG_LINK            Path to active CLI log / symlink, e.g. "$HOME/.gemini/antigravity-cli/cli.log" (optional)
 #   MAX_RECONNECT_FAILS     Consecutive "Connection status: Failed before open" before recycle (default: 4)
 #   STUCK_RETRANS_THRESHOLD TCP :443 Send-Q>0 retransmit count while disconnected before recycle (default: 6)
+#   LOCAL_ONLY              Set to 1 (or pass --local-only) to run Layers 1-2 only without touching watcher.lock
 #
 # Output: one-line JSON
-#   Exit 0 -> {"action":"NONE", ...}        (Routine exits silently)
-#   Exit 1 -> {"action":"WAKE_PARENT", ...} (Routine calls WakeParent to restart watcher relay)
+#   Full mode:
+#     Exit 0 -> {"action":"NONE", ...}        (Routine exits silently)
+#     Exit 1 -> {"action":"WAKE_PARENT", ...} (Routine calls WakeParent to restart watcher relay)
+#   Local-only mode (--local-only / LOCAL_ONLY=1):
+#     Exit 0 -> healthy or healed locally (watcher:"skipped", action:"NONE")
+#     Exit 1 -> local heal failed (job/frpc/tunnel failed)
 set -euo pipefail
+
+LOCAL_ONLY="${LOCAL_ONLY:-0}"
+for arg in "$@"; do
+  case "$arg" in
+    --local-only) LOCAL_ONLY=1 ;;
+    -h|--help)
+      sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
 
 JOB_NAME="${JOB_NAME:?JOB_NAME is required}"
 START_SCRIPT="${START_SCRIPT:?START_SCRIPT is required}"
 MATCH_PATTERN="${MATCH_PATTERN:-}"
+FRPC_MATCH_PATTERN="${FRPC_MATCH_PATTERN:-}"
+FRPC_START_SCRIPT="${FRPC_START_SCRIPT:-$START_SCRIPT}"
 STALE_LOCK_SECS="${STALE_LOCK_SECS:-180}"
 LEAF_CMDLINE_EXACT="${LEAF_CMDLINE_EXACT:-}"
 CLI_LOG_LINK="${CLI_LOG_LINK:-}"
@@ -46,6 +75,27 @@ is_job_pid_alive() {
     [ -r "/proc/$pid/cmdline" ] || return 1
     tr '\0' ' ' < "/proc/$pid/cmdline" | grep -qF "$MATCH_PATTERN"
   fi
+}
+
+find_matching_pid() {
+  local pattern="$1"
+  [ -n "$pattern" ] || return 1
+  local p cmd
+  for p in /proc/[0-9]*; do
+    p="${p#/proc/}"
+    if [ "$p" = "$$" ] || [ "$p" = "$PPID" ] || [ "$p" = "${BASHPID:-}" ]; then
+      continue
+    fi
+    [ -r "/proc/$p/cmdline" ] || continue
+    cmd=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null || true)
+    [[ "$cmd" == *"FRPC_MATCH_PATTERN="* ]] && continue
+    [[ "$cmd" == *"check-and-heal.sh"* || "$cmd" == *"local-guard.sh"* ]] && continue
+    if [[ "$cmd" == *"$pattern"* ]]; then
+      echo "$p"
+      return 0
+    fi
+  done
+  return 1
 }
 
 find_leaf_serve_pid() {
@@ -135,6 +185,26 @@ if [ "$job_pid" -eq 0 ]; then
   fi
 fi
 
+# 1b. Optional frpc liveness check (prevents silent frpc crash from causing false external webhook storms)
+frpc_status="skipped"
+frpc_pid=0
+
+if [ -n "$FRPC_MATCH_PATTERN" ]; then
+  frpc_pid=$(find_matching_pid "$FRPC_MATCH_PATTERN" || echo 0)
+  if [ "$frpc_pid" -gt 0 ]; then
+    frpc_status="ok"
+  else
+    "$FRPC_START_SCRIPT" >/dev/null 2>&1 || true
+    sleep 2
+    frpc_pid=$(find_matching_pid "$FRPC_MATCH_PATTERN" || echo 0)
+    if [ "$frpc_pid" -gt 0 ]; then
+      frpc_status="restarted"
+    else
+      frpc_status="failed"
+    fi
+  fi
+fi
+
 # 2. Optional wedged-tunnel check (kills ONLY leaf binary PID so wrapper respawns fresh sockets)
 tunnel_status="ok"
 serve_pid=0
@@ -191,42 +261,46 @@ if [ -n "$LEAF_CMDLINE_EXACT" ] && [ -n "$CLI_LOG_LINK" ] && { [ "$job_status" =
 fi
 
 # 3. Verify watcher.lock (boot_id-aware, immune to post-reboot snapshot-restore mtime spoofing)
-watcher_status="ok"
-if [ ! -f "$LOCK_FILE" ]; then
-  watcher_status="missing"
-else
-  lock_size=$(stat -c %s "$LOCK_FILE" 2>/dev/null || echo 0)
-  lock_mtime=$(stat -c %Y "$LOCK_FILE" 2>/dev/null || echo 0)
-  lock_age=$((NOW - lock_mtime))
-
-  if [ "$lock_size" -gt 0 ]; then
-    read -r lock_boot_id lock_ts < "$LOCK_FILE" || true
-    if [ "${lock_boot_id:-}" != "$CUR_BOOT_ID" ]; then
-      watcher_status="stale_boot"
-      rm -f "$LOCK_FILE"
-    elif [ -z "${lock_ts:-}" ] || [ $((NOW - lock_ts)) -gt "$STALE_LOCK_SECS" ]; then
-      watcher_status="stale_timeout"
-      rm -f "$LOCK_FILE"
-    else
-      watcher_status="ok"
-    fi
+#    Skipped in --local-only mode so the 0-token local guard never touches watcher.lock or requests WAKE_PARENT.
+watcher_status="skipped"
+if [ "$LOCAL_ONLY" != "1" ]; then
+  watcher_status="ok"
+  if [ ! -f "$LOCK_FILE" ]; then
+    watcher_status="missing"
   else
-    if [ "$lock_age" -gt "$STALE_LOCK_SECS" ]; then
-      watcher_status="stale_timeout"
-      rm -f "$LOCK_FILE"
-    else
-      sleep 7
-      lock_mtime2=$(stat -c %Y "$LOCK_FILE" 2>/dev/null || echo 0)
-      if [ "$lock_mtime2" -gt "$lock_mtime" ]; then
-        watcher_status="ok"
-      elif [ "$job_status" = "restarted" ]; then
-        watcher_status="stale_reboot"
+    lock_size=$(stat -c %s "$LOCK_FILE" 2>/dev/null || echo 0)
+    lock_mtime=$(stat -c %Y "$LOCK_FILE" 2>/dev/null || echo 0)
+    lock_age=$((NOW - lock_mtime))
+
+    if [ "$lock_size" -gt 0 ]; then
+      read -r lock_boot_id lock_ts < "$LOCK_FILE" || true
+      if [ "${lock_boot_id:-}" != "$CUR_BOOT_ID" ]; then
+        watcher_status="stale_boot"
         rm -f "$LOCK_FILE"
-      elif [ "$lock_age" -le 90 ]; then
-        watcher_status="ok_turn_gap"
-      else
+      elif [ -z "${lock_ts:-}" ] || [ $((NOW - lock_ts)) -gt "$STALE_LOCK_SECS" ]; then
         watcher_status="stale_timeout"
         rm -f "$LOCK_FILE"
+      else
+        watcher_status="ok"
+      fi
+    else
+      if [ "$lock_age" -gt "$STALE_LOCK_SECS" ]; then
+        watcher_status="stale_timeout"
+        rm -f "$LOCK_FILE"
+      else
+        sleep 7
+        lock_mtime2=$(stat -c %Y "$LOCK_FILE" 2>/dev/null || echo 0)
+        if [ "$lock_mtime2" -gt "$lock_mtime" ]; then
+          watcher_status="ok"
+        elif [ "$job_status" = "restarted" ]; then
+          watcher_status="stale_reboot"
+          rm -f "$LOCK_FILE"
+        elif [ "$lock_age" -le 90 ]; then
+          watcher_status="ok_turn_gap"
+        else
+          watcher_status="stale_timeout"
+          rm -f "$LOCK_FILE"
+        fi
       fi
     fi
   fi
@@ -234,11 +308,17 @@ fi
 
 action="NONE"
 exit_code=0
-if [ "$job_status" != "ok" ] || [ "$tunnel_status" = "recycle_failed" ] || [[ "$watcher_status" != ok* ]]; then
-  action="WAKE_PARENT"
-  exit_code=1
+if [ "$LOCAL_ONLY" = "1" ]; then
+  if [ "$job_status" = "failed" ] || [ "$frpc_status" = "failed" ] || [ "$tunnel_status" = "recycle_failed" ]; then
+    exit_code=1
+  fi
+else
+  if [ "$job_status" != "ok" ] || [ "$frpc_status" = "failed" ] || [ "$tunnel_status" = "recycle_failed" ] || [[ "$watcher_status" != ok* ]]; then
+    action="WAKE_PARENT"
+    exit_code=1
+  fi
 fi
 
-printf '{"action":"%s","job":"%s","tunnel":"%s","watcher":"%s","job_pid":%s,"serve_pid":%s,"boot_id":"%s","uptime_since":"%s"}\n' \
-  "$action" "$job_status" "$tunnel_status" "$watcher_status" "$job_pid" "$serve_pid" "$CUR_BOOT_ID" "$UPTIME_SINCE"
+printf '{"action":"%s","job":"%s","frpc":"%s","tunnel":"%s","watcher":"%s","job_pid":%s,"frpc_pid":%s,"serve_pid":%s,"boot_id":"%s","uptime_since":"%s"}\n' \
+  "$action" "$job_status" "$frpc_status" "$tunnel_status" "$watcher_status" "$job_pid" "$frpc_pid" "$serve_pid" "$CUR_BOOT_ID" "$UPTIME_SINCE"
 exit "$exit_code"
