@@ -1,0 +1,521 @@
+"""Offline regressions using local child processes, byte streams and temporary files."""
+import fcntl
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+import http.client
+import io
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "skills/bot-keepalive/scripts"
+sys.path.insert(0, str(SCRIPTS))
+import keepalive as ka
+import watchdog as wd
+
+HEALTH = dict(ok=True, maintenance=False, guard="healthy", watcher="healthy",
+              wrapper="healthy", frpc="healthy", tunnel="disabled")
+START = 1700000000
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=ROOT)
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.config = self.root / "config.json"
+
+    def configure(self, **options):
+        self.config.write_text(json.dumps(options))
+        self.config.chmod(0o600)
+
+
+class WatchdogTests(Case):
+    def setUp(self):
+        super().setUp()
+        self.directory = self.root / "state"
+        self.path = self.directory / "state.json"
+        self.options = dict(state_dir=str(self.directory), probe_url="http://localhost/health",
+                            webhook_url="https://webhook.invalid/private-path", key="private-key")
+        self.configure(**self.options)
+
+    def tick(self, minute, probe="down", reply=202, mode=None):
+        with patch.object(wd, "probe", return_value=probe), patch.object(wd.time, "time", return_value=START + minute * 60):
+            with patch.object(wd, "request") as post:
+                if isinstance(reply, BaseException):
+                    post.side_effect = reply
+                else:
+                    post.return_value = (reply, b"")
+                result = wd.run(self.config, mode)
+                self.assertEqual(post.call_count, int(result.startswith("HTTP") or result == "network-error"))
+                return result
+
+    def state(self):
+        return wd.read_state(self.path)
+
+    def test_24h_timeout_and_flapping(self):
+        posts = [m for m in range(1440) if self.tick(m, reply=TimeoutError()) == "network-error"]
+        self.assertEqual(posts, [2, 17, 32])
+        self.assertEqual(self.state()["attempts"], 3)
+        self.assertEqual(self.state()["history"], [START + m * 60 for m in posts])
+        # A new outage every six minutes, with full recoveries and failed POSTs.
+        posts = []
+        for m in range(1440, 2880):
+            outcome = self.tick(m, "up" if m % 6 < 3 else "down", 429)
+            if outcome == "HTTP 429":
+                posts.append(m)
+        self.assertEqual(len(posts), 6)
+        self.assertTrue(all(b - a >= 15 for a, b in zip(posts, posts[1:])))
+        self.assertEqual(self.tick(posts[0] + 1439), "budget")
+        self.assertEqual(self.tick(posts[0] + 1440), "HTTP 202")
+
+    def test_post_reserved_even_if_process_dies(self):
+        self.tick(0)
+        self.tick(1)
+
+        def crash(url, timeout, key):
+            s = self.state()
+            self.assertEqual((s["attempts"], s["last"], s["history"]), (1, START + 120, [START + 120]))
+            raise SystemExit
+
+        with patch.object(wd, "probe", return_value="down"), patch.object(wd, "request", crash):
+            with patch.object(wd.time, "time", return_value=START + 120), self.assertRaises(SystemExit):
+                wd.run(self.config)
+        self.assertEqual(self.tick(3), "cooldown")
+        self.assertEqual(self.tick(17, reply=OSError()), "network-error")
+        self.assertEqual(self.tick(32, reply=503), "HTTP 503")
+        self.assertEqual(self.tick(47), "breaker")
+
+    def test_parallel_ticks_and_failed_write(self):
+        self.configure(**self.options, fail_threshold=1)
+        with patch.object(wd, "probe", return_value="down"), patch.object(wd, "request", return_value=(202, b"")) as post:
+            with patch.object(wd.os, "fsync", side_effect=OSError), self.assertRaises(OSError):
+                wd.run(self.config)
+            post.assert_not_called()
+            with ThreadPoolExecutor(max_workers=5) as pool:
+                outcomes = list(pool.map(wd.run, [self.config] * 5))
+            self.assertEqual(outcomes.count("HTTP 202"), 1)
+            self.assertEqual(outcomes.count("cooldown"), 4)
+            post.assert_called_once()
+            self.assertEqual(self.state()["attempts"], 1)
+            self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+
+    def test_recovery_requires_three_and_preserves_cooldown(self):
+        for m in range(8):
+            self.assertIn(self.tick(m, "up" if m % 3 == 2 else "down"), ("up", "debounce"))
+        self.assertEqual(self.tick(8), "HTTP 202")
+        for m in (9, 10):
+            self.tick(m, "up")
+        self.tick(11)
+        self.assertEqual(self.state()["attempts"], 1)
+        for m in (12, 13, 14):
+            self.tick(m, "up")
+        self.assertEqual(self.state()["attempts"], 0)
+        self.assertEqual(self.state()["history"], [START + 480])
+        for m in (15, 16):
+            self.assertEqual(self.tick(m), "debounce")
+        self.assertEqual(self.tick(17), "cooldown")
+        self.assertEqual(self.tick(23), "HTTP 202")
+
+    def test_auth_breaker_survives_recovery_and_reset_keeps_budget(self):
+        for m in (0, 1):
+            self.tick(m)
+        self.assertEqual(self.tick(2, reply=401), "HTTP 401")
+        for m in (3, 4, 5):
+            self.tick(m, "up")
+        for m in (6, 7):
+            self.tick(m)
+        self.assertEqual(self.tick(20), "breaker")
+        self.tick(21, mode="reset")
+        self.assertEqual(len(self.state()["history"]), 1)
+        for m in (22, 23):
+            self.tick(m)
+        self.assertEqual(self.tick(24, reply=403), "HTTP 403")
+        self.assertEqual(self.tick(1500), "breaker")
+
+    def test_half_open_still_obeys_cooldown_and_budget(self):
+        self.configure(**self.options, half_open=1800, max_attempts=1, budget=2, fail_threshold=1)
+        self.assertEqual(self.tick(0), "HTTP 202")
+        self.assertEqual(self.tick(29), "breaker")
+        self.assertEqual(self.tick(30), "HTTP 202")
+        self.assertEqual(self.tick(60), "budget")
+
+    def test_dry_run_is_read_only_and_redacted(self):
+        def snapshot():
+            return [(f, f.stat().st_mtime_ns, f.read_bytes() if f.is_file() else None)
+                    for f in self.root.rglob("*")]
+        before = snapshot()
+        self.assertEqual(self.tick(0, mode="dry-run"), "dry-run debounce")
+        self.assertEqual(snapshot(), before)
+        self.tick(1)
+        self.tick(2)
+        before = snapshot()
+        self.assertEqual(self.tick(3, mode="dry-run"), "dry-run post")
+        self.assertEqual(snapshot(), before)
+
+    def test_maintenance_latches_across_lost_tunnel(self):
+        self.tick(0)
+        self.tick(1)
+        self.assertEqual(self.tick(2, "maintenance"), "paused")
+        self.assertEqual(self.tick(500), "paused")
+        self.tick(501, mode="resume")
+        self.assertEqual(self.tick(502), "debounce")
+        self.tick(503, mode="pause")
+        with patch.object(wd, "probe", side_effect=AssertionError):
+            self.assertEqual(wd.run(self.config), "paused")
+
+    def test_invalid_config_permissions_and_state_fail_closed(self):
+        self.config.chmod(0o644)
+        with self.assertRaises(ValueError):
+            wd.run(self.config)
+        self.config.chmod(0o600)
+        self.tick(0)
+        self.assertEqual(self.directory.stat().st_mode & 0o777, 0o700)
+        self.directory.chmod(0o755)
+        with self.assertRaises(ValueError):
+            wd.run(self.config)
+        self.directory.chmod(0o700)
+        for data in ("{", "[]", "{}", '{"unknown":0}', json.dumps(dict(wd.EMPTY, fail=-1)),
+                     json.dumps(dict(wd.EMPTY, attempts=False)), json.dumps(dict(wd.EMPTY, history=[1, 0])),
+                     json.dumps(dict(wd.EMPTY, history=["123"])), json.dumps(dict(wd.EMPTY, success=1, fail=2))):
+            self.path.write_text(data)
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                wd.run(self.config)
+        for mode in ("tcp", "frps_api"):
+            self.configure(**self.options, mode=mode)
+            with self.assertRaisesRegex(ValueError, "config"):
+                wd.run(self.config)
+
+    def test_real_urllib_bearer_and_503_body(self):
+        with patch.object(wd.urllib.request.HTTPSHandler, "https_open") as call:
+            call.return_value = HTTPError("url", 401, "no", {}, io.BytesIO())
+            self.assertEqual(wd.request(self.options["webhook_url"], 15, "private-key"), (401, b""))
+            req = call.call_args.args[0]
+            self.assertEqual(req.get_method(), "POST")
+            self.assertEqual(req.get_header("Authorization"), "Bearer private-key")
+            self.assertNotIn(b"private-key", req.data)
+            call.return_value = HTTPError("url", 302, "moved", {"location": "https://elsewhere.invalid/"}, io.BytesIO())
+            self.assertEqual(wd.request(self.options["webhook_url"], 15, "private-key"), (302, b""))
+            self.assertEqual(call.call_count, 2)
+        with patch.object(wd.urllib.request.HTTPHandler, "http_open") as call:
+            call.return_value = HTTPError("url", 503, "off", {}, io.BytesIO(b'{"maintenance":true}'))
+            self.assertEqual(wd.probe(dict(self.options, mode="http", timeout=1)), "maintenance")
+
+    def test_strict_http_probe(self):
+        for code, body, expected in [(200, HEALTH, "up"), (503, HEALTH, "down"),
+                                     (200, dict(HEALTH, ok=1), "down"), (200, {}, "down"),
+                                     (200, dict(HEALTH, watcher="stale"), "down"), (200, None, "down"),
+                                     (503, dict(HEALTH, maintenance=True), "maintenance")]:
+            with self.subTest(body=body), patch.object(wd, "request", return_value=(code, json.dumps(body).encode())):
+                self.assertEqual(wd.probe(dict(self.options, mode="http", timeout=1)), expected)
+        with patch.object(wd, "request", return_value=(200, b"<html>login")):
+            self.assertEqual(wd.probe(dict(self.options, mode="http", timeout=1)), "down")
+
+    def test_ssh_requires_banner(self):
+        for banner, expected in [(b"SSH-2.0-OpenSSH_9.8\r\n", "up"), (b"", "down"),
+                                 (b"HTTP/1.1 200 OK\n", "down"), (b"SSH-\n", "down")]:
+            stream = SimpleNamespace(makefile=lambda *args: io.BytesIO(banner))
+            with patch.object(socket, "create_connection", return_value=nullcontext(stream)):
+                self.assertEqual(wd.probe(dict(mode="ssh", port=22, timeout=1)), expected)
+
+
+class KeeperTests(Case):
+    def setUp(self):
+        super().setUp()
+        self.sleeper = [sys.executable, "-c", "import time; time.sleep(120)", self.root.name]
+        self.configure(service=self.sleeper)
+        self.k = ka.Keeper(self.config)
+        # Only the listen socket is stubbed in this child. Lock, PID file, heartbeat,
+        # detached workers and signals use the real kernel and the unmodified guard loop.
+        self.k.command = [sys.executable, "-c", f"""
+import sys
+sys.path.insert(0, {str(SCRIPTS)!r})
+import keepalive as k
+from unittest.mock import MagicMock
+k.ThreadingHTTPServer = MagicMock()
+k.Keeper(k.Path({str(self.config)!r})).guard()
+"""]
+        self.children = []
+        popen = subprocess.Popen
+
+        def track(*args, **kwargs):
+            child = popen(*args, **kwargs)
+            self.children.append(child)
+            return child
+
+        patched = patch.object(subprocess, "Popen", track)
+        patched.start()
+        self.addCleanup(patched.stop)
+        self.addCleanup(self.reap)
+
+    def reap(self):
+        for child in reversed(self.children):
+            if child.poll() is None:
+                if os.getpgid(child.pid) == child.pid:
+                    os.killpg(child.pid, signal.SIGKILL)
+                else:
+                    child.kill()
+            child.wait(timeout=3)
+
+    def http(self, method="GET", path="/health"):
+        output = bytearray()
+        request = f"{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode()
+        sock = SimpleNamespace(makefile=lambda *a: io.BytesIO(request), sendall=output.extend)
+        ka.Health(sock, ("127.0.0.1", 1), SimpleNamespace(keeper=self.k))
+        reply = http.client.HTTPResponse(SimpleNamespace(makefile=lambda *a: io.BytesIO(output)))
+        reply.begin()
+        return reply.status, reply.read()
+
+    def test_cli_wait_and_heartbeat_boot_expiry(self):
+        args = [str(SCRIPTS / "keepalive.py"), "wait", "--config", str(self.config), "--seconds", "0"]
+        self.assertEqual(subprocess.check_output(args), b"RUNNING\n")
+        beat = self.root / "watcher.lock"
+        old = beat.stat().st_ino
+        self.assertEqual(self.k.wait(0), "RUNNING")
+        self.assertNotEqual(beat.stat().st_ino, old)
+        self.assertEqual(self.k.heartbeat("watcher.lock", 180), "healthy")
+        for boot, age in [("old", 0), (ka.BOOT, 181), (ka.BOOT, -3600)]:
+            ka.atomic(beat, dict(boot_id=boot, time=time.time() - age))
+            self.assertEqual(self.k.check()["watcher"], "stale")
+            self.assertEqual(self.k.check()["action"], "WAKE_PARENT")
+        self.k.stopped.touch()
+        self.assertEqual(subprocess.check_output(args), b"DONE\n")
+        self.assertFalse(beat.exists())
+
+    def test_jobs_archive_but_service_survives_crash_and_done(self):
+        jobs = self.root / "jobs"
+        jobs.mkdir()
+        jobdir = self.root / "one time job"
+        jobdir.mkdir()
+        (jobs / "job").write_text(f"{os.getpid()} {jobdir}")
+        (jobs / "gone").write_text(f"99999999 {jobdir}")
+        self.k.launch("service")
+        self.children[-1].kill()
+        self.children[-1].wait()
+        self.assertEqual(self.k.wait(0), "RUNNING")
+        self.assertTrue((self.root / "ended/gone").is_file())
+        (jobdir / "DONE").touch()
+        self.assertEqual(self.k.wait(0), "RUNNING")
+        self.assertTrue((self.root / "service.json").exists())
+        self.assertEqual({f.name for f in (self.root / "ended").iterdir()}, {"job", "gone"})
+        self.k.c.pop("service")
+        self.assertEqual(self.k.wait(0), "DONE")
+        self.assertEqual(self.k.check()["action"], "NONE")
+
+    def test_guard_relaunch_stale_and_dead_and_service_heal(self):
+        self.k.beat("watcher.lock")
+        state = self.k.manage("ensure")
+        self.assertEqual((state["guard"], state["action"]), ("healthy", "NONE"))
+        first = self.k.live("guard")
+        self.assertIsNotNone(first)
+        self.k.manage("ensure")
+        self.assertEqual(first, self.k.live("guard"))
+        os.kill(first.pid, signal.SIGKILL)
+        self.assertEqual(self.k.manage("ensure")["guard"], "healthy")
+        second = self.k.live("guard")
+        self.assertNotEqual(first, second)
+        os.kill(second.pid, signal.SIGSTOP)
+        ka.atomic(self.root / "guard.beat", dict(boot_id=ka.BOOT, time=0))
+        self.assertEqual(self.k.guard_state(), "stale")
+        self.assertEqual(self.k.manage("ensure")["guard"], "healthy")
+        self.assertNotEqual(second, self.k.live("guard"))
+        wrapper = self.k.live("service")
+        os.kill(wrapper.pid, signal.SIGKILL)
+        self.children[0].wait(timeout=2)
+        self.assertEqual(self.k.manage("ensure")["wrapper"], "healthy")
+        self.assertNotEqual(wrapper.pid, self.k.live("service").pid)
+        self.k.manage("stop")
+
+    def test_flocks_are_independent_and_not_inherited(self):
+        with (self.root / "guard.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with patch.object(ka, "ThreadingHTTPServer", side_effect=AssertionError):
+                self.k.guard()  # second guard exits before binding
+            self.k.manage("ensure", local=True)
+            p = self.k.live("service")
+            self.assertIsNotNone(p)
+        targets = {os.readlink(f) for f in Path(f"/proc/{p.pid}/fd").iterdir()}
+        for name in ("guard.lock", "heal.lock"):
+            self.assertNotIn(str(self.root / name), targets)
+            with (self.root / name).open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_timeout_fixed_period_and_loopback(self):
+        clock = [0]
+        sleeps = []
+
+        def sleep(delay):
+            sleeps.append(delay)
+            clock[0] += delay
+            if len(sleeps) == 2:
+                self.k.stopped.touch()
+
+        def worker(args, **kwargs):
+            self.assertTrue(kwargs["close_fds"])
+            self.assertEqual(kwargs["timeout"], 9)
+            clock[0] += 9
+            raise subprocess.TimeoutExpired(args, 9)
+
+        with patch.object(ka, "ThreadingHTTPServer") as httpd, patch.object(ka.subprocess, "run", worker), \
+                patch.object(ka.time, "monotonic", lambda: clock[0]), patch.object(ka.time, "sleep", sleep):
+            self.k.guard()
+            httpd.assert_called_once_with(("127.0.0.1", 8765), ka.Health)
+        self.assertEqual(sleeps, [3, 3])
+
+    def test_read_only_http_and_maintenance_stop_resume(self):
+        self.k.beat("watcher.lock")
+        self.k.manage("ensure")
+        self.assertEqual(self.http()[0], 200)
+        for method, path in [("POST", "/health"), ("PUT", "/stop"), ("DELETE", "/"),
+                             ("GET", "/stop"), ("GET", "/health?resume=1")]:
+            self.assertGreaterEqual(self.http(method, path)[0], 400)
+        self.assertFalse(self.k.stopped.exists())
+        (self.root / "watcher.lock").unlink()
+        with patch.object(self.k, "launch", side_effect=AssertionError), patch.object(self.k, "kill", side_effect=AssertionError):
+            code, data = self.http()
+            self.assertEqual(code, 503)
+            self.assertEqual(json.loads(data)["watcher"], "missing")
+            self.assertFalse((self.root / "watcher.lock").exists())
+        self.assertTrue(self.k.manage("stop")["maintenance"])
+        self.assertIsNone(self.k.live("guard"))
+        self.assertIsNone(self.k.live("service"))
+        with patch.object(ka.subprocess, "Popen", side_effect=AssertionError):
+            self.assertEqual(self.k.manage("ensure")["action"], "NONE")
+            self.assertEqual(self.k.wait(0), "DONE")
+            self.k.guard()
+            code, data = self.http()
+            self.assertEqual(code, 503)
+            self.assertTrue(json.loads(data)["maintenance"])
+            with patch.object(wd, "request", return_value=(code, data)):
+                self.assertEqual(wd.probe(dict(mode="http", probe_url="offline", timeout=1)), "maintenance")
+        self.assertEqual(self.k.manage("resume")["action"], "WAKE_PARENT")
+        self.assertIsNotNone(self.k.live("service"))
+        self.k.manage("stop")
+
+    def test_frpc_connection_and_restart_throttle(self):
+        self.k.c["frpc"] = self.sleeper + ["client"]
+        with patch.object(ka, "connections", return_value=[]):
+            self.assertEqual(self.k.frpc(True), "starting")
+            client = self.k.live("frpc")
+            self.assertEqual(self.k.frpc(True), "starting")
+            self.assertEqual(client, self.k.live("frpc"))
+            (self.root / "frpc.retry").unlink()
+            self.assertEqual(self.k.frpc(False), "failed")
+            self.assertEqual(self.k.frpc(True), "starting")
+            self.assertNotEqual(client, self.k.live("frpc"))
+            self.k.frpc(True)
+            self.assertEqual(len(self.children), 2)
+        with patch.object(ka, "connections", return_value=[0]):
+            self.assertEqual(self.k.frpc(True), "healthy")
+        self.k.manage("stop")
+        self.assertIsNone(self.k.live("frpc"))
+
+    def test_ss_pid_port_sendq_and_unavailable(self):
+        rows = [f'ESTAB 0 {q} a:15 b:{port} users:(("cli",pid={pid},fd=9)) timer:(on,1sec,{n})'
+                for q, port, pid, n in [(1, 443, 123, 8), (1, 444, 12, 8), (0, 443, 12, 8), (1, 443, 12, 6)]]
+        fake = SimpleNamespace(returncode=0, stdout="\n".join(rows), stderr="")
+        with patch.object(ka.subprocess, "run", return_value=fake):
+            self.assertEqual(list(ka.connections(12, 443)), [0, 6])
+            fake.stderr = "permission denied"
+            with self.assertRaises(OSError):
+                list(ka.connections(12, 443))
+        self.k.c["frpc"] = self.sleeper
+        self.k.launch("frpc")
+        with patch.dict(os.environ, PATH=""):
+            self.assertEqual(self.k.frpc(True), "unknown")
+            self.assertEqual(len(self.children), 1)
+
+    def tunnel_fixture(self):
+        # This wrapper really replaces the leaf on exit, including after a recycle.
+        wrapper_code = ("import subprocess, sys\n"
+                        "while True:\n"
+                        "    subprocess.run(sys.argv[1:])\n")
+        self.k.c["service"] = [sys.executable, "-c", wrapper_code, *self.sleeper]
+        self.log = self.root / "cli.log"
+        self.k.c["tunnel"] = dict(argv=self.sleeper, log=str(self.log), min_age=0)
+        self.wrapper = self.k.launch("service")
+        self.assertIsNotNone(self.wrapper)
+        for _ in range(100):
+            self.leaf = ka.leaf(self.wrapper, self.sleeper)
+            if self.leaf:
+                break
+            time.sleep(.01)
+        self.assertIsNotNone(self.leaf)
+        self.marker = f"Starting language server process with pid {self.leaf.pid}\n"
+        self.failure = "Connection status: Failed before open\n"
+        self.connected = "Connection status: Connected\n"
+        self.log.write_text(self.marker + self.failure * 4)
+
+    def test_current_pid_interval_and_retransmission(self):
+        self.tunnel_fixture()
+        other = self.marker.replace(f"{self.leaf.pid}\n", f"{self.leaf.pid}0\n")
+        with patch.object(ka, "connections", return_value=[7]):
+            os.utime(self.log, (1, 1))
+            self.assertEqual(self.k.tunnel(self.wrapper, True), "unknown")
+            for text, expected in [
+                    (other + self.failure * 5, "unknown"),
+                    (self.marker + self.failure * 4 + other + self.connected, "unknown"),
+                    (other + self.failure * 5 + self.marker, "starting"),
+                    (self.marker + self.failure * 4 + self.marker + self.connected, "healthy"),
+                    (self.marker + self.failure * 4 + self.connected, "healthy"),
+                    (self.marker + self.connected + "No inbound traffic from server\n", "wedged")]:
+                with self.subTest(text=text):
+                    self.log.write_text(text)
+                    self.assertEqual(self.k.tunnel(self.wrapper, False), expected)
+        self.assertEqual(ka.process(self.leaf.pid), self.leaf)
+
+    def test_recycle_only_after_confirmation_and_grace(self):
+        self.tunnel_fixture()
+        with patch.dict(os.environ, PATH=""):
+            self.assertEqual(self.k.tunnel(self.wrapper, True), "unknown")
+        self.k.c["tunnel"]["min_age"] = 90
+        self.assertEqual(self.k.tunnel(self.wrapper, True), "starting")
+        self.k.c["tunnel"]["min_age"] = 0
+        with patch.object(ka, "connections", return_value=[]):
+            self.assertEqual(self.k.tunnel(self.wrapper, False), "wedged")
+            with patch.object(ka, "terminate", return_value=False):
+                self.assertEqual(self.k.tunnel(self.wrapper, True), "failed")
+            self.assertEqual(ka.process(self.leaf.pid), self.leaf)
+            self.assertEqual(self.k.tunnel(self.wrapper, True), "recycled")
+        self.assertEqual(ka.process(self.wrapper.pid), self.wrapper)
+        self.assertIsNone(ka.process(self.leaf.pid))
+        self.assertNotEqual(ka.leaf(self.wrapper, self.sleeper).pid, self.leaf.pid)
+
+    def test_ambiguous_outside_tree_uid_and_start_time_are_safe(self):
+        self.tunnel_fixture()
+        stranger = subprocess.Popen(self.sleeper, **ka.DETACHED)
+        with patch.object(ka, "connections", return_value=[]), patch.object(ka, "terminate", side_effect=AssertionError):
+            self.assertEqual(self.k.tunnel(self.wrapper, True), "unknown")
+            self.assertEqual(ka.process(self.leaf.pid), self.leaf)
+            self.assertIsNone(stranger.poll())
+            stranger.terminate()
+            stranger.wait()
+            wrong_parent = self.wrapper._replace(start=self.wrapper.start + 1)
+            self.assertEqual(self.k.tunnel(wrong_parent, True), "missing")
+            unrelated = subprocess.Popen(self.sleeper + ["unrelated"], **ka.DETACHED)
+            self.assertIsNone(ka.leaf(ka.process(unrelated.pid), self.sleeper))
+            self.assertEqual(self.k.tunnel(ka.process(unrelated.pid), True), "missing")
+            other_uid = os.getuid() + 1
+            with patch.object(ka.os, "getuid", return_value=other_uid):
+                self.assertEqual(self.k.tunnel(self.wrapper, True), "missing")
+        for changed in (self.leaf._replace(argv=["other"]), self.leaf._replace(start=0)):
+            self.assertFalse(ka.terminate(self.leaf, lambda: changed))
+        self.assertEqual(ka.process(self.leaf.pid), self.leaf)
+        self.assertEqual(self.k.tunnel(None, True), "missing")
+        self.k.c.pop("tunnel")
+        self.assertEqual(self.k.tunnel(None, True), "disabled")
+
+
+if __name__ == "__main__":
+    unittest.main()

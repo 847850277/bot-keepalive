@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Run one watchdog tick on the frps VPS."""
+import argparse, json, re, time
+import fcntl, os, stat, tempfile
+import http.client
+from pathlib import Path
+import socket
+import urllib.request
+from urllib.parse import urlsplit
+
+LIMITS = dict(fail_threshold=3, recovery_threshold=3, cooldown=900, max_attempts=3,
+              budget=6, half_open=0, timeout=5)
+EMPTY = dict(fail=0, success=0, attempts=0, last=0, history=[], auth=False, paused=False)
+
+# Only these transports. Never follow redirects or discard a maintenance 503 body.
+HTTP = urllib.request.OpenerDirector()
+HTTP.add_handler(urllib.request.HTTPHandler())
+HTTP.add_handler(urllib.request.HTTPSHandler())
+
+def request(url, timeout, key=None):
+    req = urllib.request.Request(url)
+    if key:
+        req.add_unredirected_header("Authorization", "Bearer " + key)
+        req.add_header("Content-Type", "application/json")
+        req.data = b'{"source":"frps-watchdog"}'
+    with HTTP.open(req, timeout=timeout) as response:
+        return response.code, b"" if key else response.read(4097)
+
+def probe(c):
+    try:
+        if c["mode"] == "ssh":
+            address = (c.get("host", "127.0.0.1"), c["port"])
+            with socket.create_connection(address, c["timeout"]) as s, s.makefile("rb") as stream:
+                banner = stream.readline(256)
+                return "up" if re.fullmatch(rb"SSH-(2\.0|1\.99)-[!-~]+( [ -~]*)?\r?\n", banner) else "down"
+        code, data = request(c["probe_url"], c["timeout"])
+        body = json.loads(data) if len(data) <= 4096 else None
+        if isinstance(body, dict) and code in (200, 503):
+            if body.get("maintenance") is True:
+                return "maintenance"
+            if (code == 200 and body.get("ok") is True and body.get("maintenance") is False
+                    and body.get("guard") == body.get("watcher") == "healthy"
+                    and all(body.get(k) in ("healthy", "disabled") for k in ("wrapper", "frpc", "tunnel"))):
+                return "up"
+    except (OSError, ValueError, http.client.HTTPException, RecursionError):
+        pass
+    return "down"
+
+def read_state(path):
+    try:
+        s = json.loads(path.read_text())
+    except FileNotFoundError:
+        return EMPTY.copy()
+    if (not isinstance(s, dict) or s.keys() != EMPTY.keys()
+            or any(type(s[k]) is not type(v) for k, v in EMPTY.items())
+            or any(type(n) is not int or not 0 <= n < 2**63
+                   for n in [s["fail"], s["success"], s["attempts"], s["last"], *s["history"]])
+            or s["history"] != sorted(s["history"]) or s["fail"] and s["success"]
+            or s["history"] and s["history"][-1] != s["last"]):
+        raise ValueError("invalid state")
+    return s
+
+def decide(c, s, result, now):
+    s["history"] = [t for t in s["history"] if t > now - 86400]
+    if result == "maintenance":
+        s["paused"] = True
+        return "paused"
+    if result == "up":
+        s.update(fail=0, success=s["success"] + 1)
+        if s["success"] >= c["recovery_threshold"]:
+            s["attempts"] = 0
+        return "up"
+    s.update(success=0, fail=s["fail"] + 1)
+    if s["fail"] < c["fail_threshold"]:
+        return "debounce"
+    elapsed = now - s["last"]
+    can_retry = c["half_open"] and elapsed >= c["half_open"]
+    if s["auth"] or (s["attempts"] >= c["max_attempts"] and not can_retry):
+        return "breaker"
+    if (s["last"] or s["history"]) and elapsed < c["cooldown"]:
+        return "cooldown"
+    if len(s["history"]) >= c["budget"]:
+        return "budget"
+    s.update(last=now, attempts=s["attempts"] + 1)
+    s["history"].append(now)
+    return "post"
+
+def tick(c, path, directory, mode):
+    s = read_state(path)
+
+    def save():
+        with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as tmp:
+            json.dump(s, tmp)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, path)
+        os.fsync(directory)
+
+    if mode in ("pause", "resume", "reset"):
+        s.update(fail=0, success=0)
+        s.update(dict(auth=False, attempts=0) if mode == "reset" else dict(paused=mode == "pause"))
+        save()
+        return mode
+    if s["paused"]:
+        return "paused"
+    result = decide(c, s, probe(c), int(time.time()))
+    if mode == "dry-run":
+        return "dry-run " + result
+    save()  # Reserve the attempt durably before POST, including on timeout or crash.
+    if result != "post":
+        return result
+    try:
+        code, _ = request(c["webhook_url"], 15, c["key"])
+    except (OSError, ValueError, http.client.HTTPException):
+        return "network-error"
+    if code in (401, 403):
+        s["auth"] = True
+        save()
+    return f"HTTP {code}"
+
+def run(config, mode=None):
+    with config.open() as f:
+        info = os.fstat(f.fileno())
+        if info.st_mode != stat.S_IFREG | 0o600 or info.st_uid != os.getuid():
+            raise ValueError("config requires 0600")
+        c = {**LIMITS, "mode": "http", **json.load(f)}
+    hook = urlsplit(c["webhook_url"])
+    if (any(type(c[k]) is not int or c[k] < int(k != "half_open") for k in LIMITS)
+            or not re.fullmatch(r"[!-~]+", c["key"]) or hook.scheme != "https" or not hook.hostname
+            or c["mode"] not in ("http", "ssh")
+            or c["mode"] == "ssh" and not (type(c["port"]) is int and 0 < c["port"] < 65536)
+            or c["mode"] == "http" and urlsplit(c["probe_url"]).scheme not in ("http", "https")):
+        raise ValueError("invalid config")
+    root = Path(c.get("state_dir", "~/.local/state/bot-keepalive")).expanduser()
+    path = root / "state.json"
+    if mode == "dry-run":
+        return tick(c, path, None, mode)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError("state directory requires 0700")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return tick(c, path, fd, mode)
+    finally:
+        os.close(fd)
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, required=True)
+    group = parser.add_mutually_exclusive_group()
+    for option in ("dry-run", "pause", "resume", "reset"):
+        group.add_argument("--" + option, action="store_const", dest="mode", const=option)
+    args = parser.parse_args()
+    try:
+        print(run(args.config, args.mode))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        parser.exit(1, "Watchdog stopped. Check configuration, permissions and state JSON.\n")

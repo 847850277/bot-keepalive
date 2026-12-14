@@ -1,183 +1,111 @@
 # bot-keepalive
 
-**Keep your [Grok Bot](https://x.ai/bot) cloud computer awake while long jobs run, for the fewest tokens possible — with 0-token local self-healing and on-demand `frp` + Webhook recovery.**
+Grok Bot 云电脑上的一个 watcher 通过前台等待保持会话活跃。主会话负责接力。
+本机 guard 每 12 秒检查一次 wrapper、frpc 和可选的业务隧道，单次自愈限时 9 秒。
+外网 VPS 每分钟通过 frps 读取 guard 的 `/health`。持续故障才向 Grok Bot 的 Webhook 发送 POST。
+Routine 运行一次 `ensure`，需要主会话介入时调用 `WakeParent`。两端巡检脚本本身不消耗模型额度。
 
-One low-effort watcher subagent (~1.8M tokens/day) + a **0-token local guard** + an external **`frps` → Grok Bot Webhook** watchdog (**0 tokens/day steady state**, ~1–3 min freeze/reboot recovery).
+## 1. 云电脑
 
-[中文说明](#中文说明)
+两端使用 Linux 和 Python 3.8+ 标准库。云电脑需要 `/proc`，连接检测使用 iproute2 的 `ss`。
+从 Bash 版切换时，先暂停旧 cron 和定时 Routine，停止旧 guard、wrapper 和 frpc，移出旧服务登记，保留一次性任务。
+在仓库根目录执行下列命令，并将 [SKILL.md](skills/bot-keepalive/SKILL.md) 保存为 Grok Bot 技能。
 
----
-
-## The problem
-
-Grok Bot puts its cloud computer to sleep after about 5 minutes of "idle". If no agent is in a conversation and you don't have the remote desktop open, the computer counts as idle, **even if it's running background jobs**. The whole machine freezes, `nohup`, `tmux`, and `frpc` included.
-
-On top of that, platform maintenance can **reboot/recreate the VM**, a long-lived tunnel (e.g., `agy remote-control serve`) can wedge on a **half-open blackholed `:443` TCP socket** while its process stays alive, and **frequent scheduled Routines burn huge quota** (a 15-minute Routine starts 96 fresh bot runs/day ≈ 2.3M–3.1M tokens/day — more than the keepalive watcher itself!).
-
-## The fix (Plan A: 0-Token Self-Healing + Webhook Wake)
-
-```text
-[Grok Bot Cloud Computer]                          [External frps VPS — 0 tokens]
-  ├── bot-keepalive watcher (low effort, ~13m)
-  ├── Your service wrapper (e.g. agy)
-  ├── frpc  <===================================>  frps + frps-webhook-watchdog.sh (1-min cron)
-  └── local-guard.sh (60s loop, 0 tokens)                 │
-       └─ check-and-heal.sh --local-only                  │ only when frp stays down >= 3 min
-          • Layer 1a: restart dead wrapper                ▼ HTTP POST (debounce + cooldown + breaker)
-          • Layer 1b: restart dead frpc            [xAI / Grok Bot Webhook Trigger URL]
-          • Layer 2:  kill wedged leaf PID                │ unfreezes / boots VM
-                                                          ▼
-                                                   [Webhook-triggered Routine — 0 tokens idle]
-                                                     └─ check-and-heal.sh (full mode)
-                                                        └─ WakeParent -> main session resumes relay
+```sh
+install -d -m 700 ~/.keepalive ~/.keepalive/jobs
+install -m 755 skills/bot-keepalive/scripts/keepalive.py ~/.keepalive/
 ```
 
-1. **Prevent 5-min idle suspension:** Start detached jobs (`setsid nohup …`) registered in `~/.keepalive/jobs/`. Run **one** global low-effort watcher subagent that blocks on a 12-minute Shell poll loop (writing `<boot_id> <unix_ts>` into `~/.keepalive/watcher.lock` every 5s) and relays every 3 waits (~39 min) to stay under Grok Bot's 50-minute subagent limit.
-   - **Tip (prevent context snowball):** Keep a **dedicated relay-only main session** and rotate to a fresh empty chat every 1–2 days. Because 39 min exceeds prompt cache TTL, an old chat with 100k+ history burns millions of extra tokens per day on cold prefills.
-2. **0-token local self-healing (`scripts/local-guard.sh`):** Runs `check-and-heal.sh --local-only` every 60 seconds inside the cloud computer (single-instance via `flock`, automatic log rotation). Handles wrapper crashes, `frpc` crashes, and wedged `:443` tunnels (leaf-PID-only recycling) within **≤ 60 seconds for 0 Grok Bot tokens**.
-3. **0-token external freeze/reboot detection (`scripts/frps-webhook-watchdog.sh`):** Runs via 1-minute `cron` on your external `frps` VPS.
-   - While healthy (99.9% of the time): **0 Grok Bot calls, 0 tokens**.
-   - When the VM freezes or reboots, `frpc` freezes/dies → `frp` disconnects → external VPS POSTs directly to **xAI's cloud Webhook Trigger URL** (bypassing `frp`) to unfreeze/boot the VM and run `check-and-heal.sh`.
-   - Built-in safeguards: **debounce** (`FAIL_THRESHOLD=3`), **cooldown** (`COOLDOWN_SECS=900`), **circuit breaker** (`MAX_CONSECUTIVE_WAKES=3` + optional `ALERT_CMD`), and auto-detection for both **Bearer Token** and **`whsec_` Standard Webhooks HMAC-SHA256**.
-4. **No external VPS?** Pair `local-guard.sh` (still 0-token ≤ 60s Layer 1/2 recovery) with a **60-minute** scheduled Routine instead of 15 minutes (cuts Routine token burn by 75%).
+将模板改为实际路径，保存为 `~/.keepalive/config.json`，权限设为 `0600`。
+所有子命令都支持 `--config PATH`，状态文件与配置放在同一专用目录内。
 
-## Cost comparison
-
-| Strategy | Keeps VM awake | Layer-2 tunnel recovery | Freeze / reboot recovery | Self-heal Routine cost | Total est. daily tokens |
-|---|---|---|---|---|---|
-| Scheduled Routine every 5 min | No (freezes between runs) | 5–30 min | 5–30 min | Very high | Highest |
-| `bot-keepalive` + 15m Scheduled Routine | Yes | ≤ 15 min | ≤ 15 min | ~2.3M–3.1M / day (96 runs) | ~4.1M–4.9M+ / day |
-| `bot-keepalive` + `local-guard` + 60m Routine | Yes | **≤ 60 sec (0 tokens)** | ≤ 60 min | ~0.6M–0.8M / day (24 runs) | ~2.4M–2.6M / day |
-| **`bot-keepalive` + Plan A (`local-guard` + `frps` Webhook)** | **Yes** | **≤ 60 sec (0 tokens)** | **~1–3 min** | **≈ 0 / day (on-demand only)** | **~1.8M / day** *(+ lean relay chat)* |
-
-## Scripts included
-
-- [`skills/bot-keepalive/scripts/check-and-heal.sh`](skills/bot-keepalive/scripts/check-and-heal.sh) — Core 3-layer health-check & self-heal helper (`--local-only` for Layers 1a/1b/2, full mode for Webhook/Routine Layer 3 + `WAKE_PARENT`).
-- [`skills/bot-keepalive/scripts/local-guard.sh`](skills/bot-keepalive/scripts/local-guard.sh) — 0-token local background daemon (`flock` single-instance, 60s loop, log rotation, `--once` test mode).
-- [`skills/bot-keepalive/scripts/frps-webhook-watchdog.sh`](skills/bot-keepalive/scripts/frps-webhook-watchdog.sh) — External `frps` VPS watchdog (`tcp`/`ssh`/`http`/`frps_api` probes, Bearer & `whsec_` HMAC auth, debounce + cooldown + circuit breaker, `--dry-run`).
-
-## Quick Start (Plan A)
-
-### 1. Inside Grok Bot Cloud Computer (`START_SCRIPT` example)
-
-Make your `START_SCRIPT` idempotently start (1) your service wrapper, (2) `frpc`, and (3) `local-guard.sh`:
-
-```bash
-#!/bin/bash
-set -euo pipefail
-mkdir -p ~/.keepalive/jobs ~/.keepalive/ended
-
-# 1) Start your service wrapper (example: agy remote-control)
-if ! pgrep -f "agy-wrapper.sh" >/dev/null 2>&1; then
-  setsid nohup /path/to/agy-wrapper.sh > ~/.keepalive/agy-wrapper.log 2>&1 < /dev/null &
-  echo "$! $HOME" > ~/.keepalive/jobs/agy
-fi
-
-# 2) Start frpc (connects to your external frps)
-if ! pgrep -f "frpc -c /path/to/frpc.toml" >/dev/null 2>&1; then
-  setsid nohup /usr/local/bin/frpc -c /path/to/frpc.toml > ~/.keepalive/frpc.log 2>&1 < /dev/null &
-fi
-
-# 3) Start 0-token local Layer-1/2 guard (flock makes duplicate calls safe no-ops)
-JOB_NAME="agy" \
-START_SCRIPT="/path/to/start.sh" \
-MATCH_PATTERN="agy-wrapper.sh" \
-FRPC_MATCH_PATTERN="frpc -c /path/to/frpc.toml" \
-LEAF_CMDLINE_EXACT="agy|remote-control|serve|" \
-CLI_LOG_LINK="$HOME/.gemini/antigravity-cli/cli.log" \
-setsid nohup /path/to/scripts/local-guard.sh >/dev/null 2>&1 < /dev/null &
+```json
+{
+  "service": ["/bin/bash", "/home/bot/agy-wrapper.sh"],
+  "frpc": ["/usr/local/bin/frpc", "-c", "/home/bot/frpc.toml"],
+  "frps_port": 7000,
+  "health_port": 8765,
+  "tunnel": {
+    "argv": ["agy", "remote-control", "serve"],
+    "log": "/home/bot/.gemini/antigravity-cli/cli.log"
+  }
+}
 ```
 
-### 2. In your Grok Bot relay main session (create Webhook Routine)
+- `service` 和 `frpc` 是前台进程的完整 argv，脚本负责分离启动。wrapper 只负责循环拉起业务子进程。
+  参数需与 `/proc/PID/cmdline` 一致。frpc 到 `frps_port` 的连接失效后，重启间隔至少 60 秒。
+- 不需要业务隧道回收时删掉 `tunnel`。叶进程须在当前 wrapper 树内、同 UID、唯一且已启动 90 秒。
+  日志末尾 1 MiB 中最后一段启动记录须匹配该 PID。连续 4 次连接失败，或断线且 443 端口重传达 6 次时才回收。
+  缺少 `ss`、无法读日志或身份不明时返回 `unknown`，跳过回收。
+- 一次性 job 在 `~/.keepalive/jobs/任务名` 中登记一行 `PID 绝对工作目录`。仅运行 job 时可省略 `service`。
+  `wait` 只将已退出或有 `DONE`、`FAILED` 文件的 job 移入 `ended/`。服务崩溃时 watcher 继续等待。
 
-Ask Grok Bot in your **dedicated relay main session**:
-> Create a routine named `keepalive-webhook-heal` with a **Webhook trigger** (no schedule). When triggered, run `check-and-heal.sh` with my env vars. If `"action":"NONE"` (exit 0), exit silently. If `"action":"WAKE_PARENT"` (exit 1), call `WakeParent` with the JSON output so this main session immediately resumes the `bot-keepalive` watcher relay.
+在现有 frpc.toml 中追加转发，VPS 端用防火墙将 18765 端口限制为仅本机可访问。
 
-Open the **Grok desktop app** → Routine details → **Webhook** section, and copy the **Webhook URL** and **Key / Signing Secret**.
-
-### 3. On your external `frps` VPS
-
-Create `/etc/grok-watchdog.env` (`chmod 600`):
-
-```bash
-WEBHOOK_URL="https://..."
-WEBHOOK_SECRET="your_bearer_key_or_whsec_secret"
-PROBE_MODE="ssh"          # tcp | ssh | http | frps_api (ssh catches frozen VMs in 5s!)
-PROBE_HOST="127.0.0.1"
-PROBE_PORT="2222"         # your frp-forwarded port on the VPS
-FAIL_THRESHOLD=3          # 3 consecutive failed ticks (~3 min)
-COOLDOWN_SECS=900         # 15 min cooldown between wakes
-MAX_CONSECUTIVE_WAKES=3   # circuit breaker after 3 failed wake attempts
+```toml
+[[proxies]]
+name = "bot-health"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 8765
+remotePort = 18765
 ```
 
-Test with `--dry-run`, then add to `crontab -e`:
+## 2. 主会话和 Webhook
+
+在专用主会话启用技能，启动 watcher。创建仅由 Webhook 触发的 Routine，指令如下。
+
+> 执行 `python3 ~/.keepalive/keepalive.py ensure`。仅当 JSON 的 `action` 是 `WAKE_PARENT` 时，
+> 携带该行 JSON 调用 `WakeParent`。`NONE` 时静默退出。接力由主会话负责。
+
+从 Routine 获取 URL 和 Bearer key，直接写入 VPS 配置。避免把密钥放在命令行、聊天或仓库中。
+
+## 3. 外网 frps VPS
+
+将 [watchdog.py](skills/bot-keepalive/scripts/watchdog.py) 安装到 `/usr/local/bin/watchdog.py`，权限 `0755`。
+用运行 cron 的账户创建 `~/.bot-watchdog.json`，权限必须是 `0600`。
+
+```json
+{
+  "mode": "http",
+  "probe_url": "http://127.0.0.1:18765/health",
+  "webhook_url": "https://example.invalid/your-routine",
+  "key": "REPLACE_ME"
+}
+```
+
+也可用 `"mode": "ssh", "host": "127.0.0.1", "port": 2222` 替换前两项，仅验证 SSH banner。
+SSH 无法检查业务和心跳。HTTP 模式会核验状态码与 JSON，收到维护信号后持续暂停。
+连续失败 3 次才尝试唤醒，连续成功 3 次才恢复。每次 POST 前持久化计数，超时和拒绝也占用额度。
+全局冷却 900 秒，单次故障最多 3 次，滚动 24 小时最多 6 次。恢复和 `--reset` 都保留冷却和预算。
+401/403 立即熔断，修正密钥后执行 `--reset`。普通熔断可配置 `"half_open": 21600` 每 6 小时重试。
+默认状态目录 `~/.local/state/bot-keepalive` 权限为 `0700`。状态损坏时停止发送，请保留并检查原记录。
+
+## 4. 验证与切换
+
+1. 云电脑运行 `python3 ~/.keepalive/keepalive.py ensure`，按技能接上 watcher。
+   用 `python3 ~/.keepalive/keepalive.py status` 只读复查。启动期可见 `starting`。
+2. 在 VPS 运行下列命令。健康时 GET 返回 200 且 `ok=true`，异常时返回 503。
+   `--dry-run` 只探测并输出决策，不发 POST，不写状态或日志。
+
+```sh
+curl -i http://127.0.0.1:18765/health
+/usr/local/bin/watchdog.py --config ~/.bot-watchdog.json --dry-run
+```
+
+确认输出 `dry-run up` 后，在 VPS 添加唯一一条 cron。
 
 ```cron
-* * * * * /usr/local/bin/frps-webhook-watchdog.sh --config /etc/grok-watchdog.env
+* * * * * /usr/local/bin/watchdog.py --config "$HOME/.bot-watchdog.json" >/dev/null
 ```
 
-## Install skill
+## 5. 计划停机与恢复
 
-Send your Grok Bot the branch link to `SKILL.md` and ask it to save it as a skill:
+- 先在 VPS 执行 `/usr/local/bin/watchdog.py --config ~/.bot-watchdog.json --pause`，再在云电脑执行
+  `python3 ~/.keepalive/keepalive.py stop`。frpc 退出后，VPS 无法通过断开的链路识别计划停机。
+- `stop` 写入维护标记，停止受管 wrapper、frpc 与 guard。独立 job 由任务所有者管理。
+  此时 `ensure` 不拉起进程，`wait` 返回 DONE。若有 `stop_failed`，检查列出的进程。
+- 云电脑执行 `python3 ~/.keepalive/keepalive.py resume`，恢复 watcher 并确认健康。
+  再在 VPS 执行 `/usr/local/bin/watchdog.py --config ~/.bot-watchdog.json --resume`。
 
-```
-https://github.com/847850277/bot-keepalive/blob/feat/webhook-frp-keepalive/skills/bot-keepalive/SKILL.md
-```
-
----
-
-## 中文说明
-
-**Grok Bot 云电脑防休眠 + 0-Token 本地巡检自愈 + 外网 `frps` Webhook 按需唤醒（方案 A）。**
-
-相比传统“每 15 分钟定时 Routine 轮询”（每天空跑 96 次、额外烧掉 ~2.3M–3.1M tokens/天，比保活 watcher 本身还贵），本分支把自愈拆成**平时 0 Token 消耗、故障分钟级拉起**的极简组合：
-
-### 整体架构（各司其职，不重复烧额度）
-
-```text
-[Grok Bot 云电脑]                                  [外网 frps VPS — 0 Token]
-  ├── bot-keepalive watcher（low effort，约 13 分钟/轮）
-  ├── 业务进程（如 agy remote-control wrapper）
-  ├── frpc  <===================================>  frps + frps-webhook-watchdog.sh（每分钟 cron）
-  └── local-guard.sh（60 秒本地循环，0 Token）             │
-       └─ check-and-heal.sh --local-only                  │ 仅当 frp 连续断开 ≥ 3 分钟
-          • Layer 1a：业务 wrapper 挂了 -> 自动拉起         ▼ 公网直连 POST（防抖 + 冷却 + 熔断）
-          • Layer 1b：frpc 挂了 -> 自动拉起         [xAI / Grok Bot 官方 Webhook URL]
-          • Layer 2：agy :443 隧道假死 -> 仅杀 leaf PID    │ 平台自动解冻 / 拉起云电脑
-                                                          ▼
-                                                   [Webhook 触发 Routine — 平时 0 Token]
-                                                     └─ check-and-heal.sh（全量模式）
-                                                        └─ WakeParent 唤醒主会话续上保活接力
-```
-
-### 为什么这套最省 Token 又最稳？
-
-1. **防休眠（~1.8M tokens/天）**：沿用单全局 low-effort watcher + 39 分钟接力 + `boot_id` 锁防假鲜活。
-   - **主会话防雪球（极重要）**：每 39 分钟唤醒主会话超过 Prompt Cache 有效期，属于全量冷 prefill；务必使用**专用于接力的干净主会话**，且**每 1~2 天换一次空会话**（在新会话重建 Webhook Routine 以更新 `WakeParent` 目标）。
-2. **本地 0-Token 巡检（[`scripts/local-guard.sh`](skills/bot-keepalive/scripts/local-guard.sh)）**：
-   - 在云电脑后台每 60 秒调用 `check-and-heal.sh --local-only`（`flock` 防多开、日志超过 5 MB 自动轮转）。
-   - 遇到业务进程崩溃、`frpc` 意外退出、或 `agy remote-control serve` 半开 `:443` 隧道假死（`Failed before open` / `Send-Q` 高重传），**本地 60 秒内直接精确自愈，全程 0 Token，不惊动 Grok Bot**。
-3. **外网 `frps` 看门狗 → Webhook 唤醒（[`scripts/frps-webhook-watchdog.sh`](skills/bot-keepalive/scripts/frps-webhook-watchdog.sh)）**：
-   - 跑在你外网 `frps` VPS 上（每分钟 cron），支持 `tcp` / `ssh`（5 秒识别整机冻结，无需等 90 秒 `heartbeatTimeout`）/ `http` / `frps_api` 四种探活。
-   - 正常在线时 **0 次调用、0 Token**；一旦云电脑冻结或重启导致 `frp` 断开，VPS 直接向 **xAI 云端 Webhook URL** 发 `POST`（不经过 `frp`）唤醒云电脑。
-   - 自动识别 **Bearer Token** 与 **`whsec_` Standard Webhooks HMAC-SHA256** 签名，内置 **防抖（连续失败 3 次）+ 冷却（15 分钟）+ 熔断（连续唤醒 3 次失败停发并可触发 `ALERT_CMD` 告警）**，绝不会连环打爆额度。
-4. **如果没有外网 VPS**：仍然建议在云电脑本地跑 `local-guard.sh`（0 Token 60 秒内自愈假死隧道），服务端定时 Routine 调到 **60 分钟一次**（相比 15 分钟直接砍掉 75% 开销）。
-
-### 消耗对比
-
-| 方案 | 防 5 分钟休眠 | `agy` 假死恢复 | 冻结 / 重启恢复 | 自愈 Routine 日耗 | 估算总日耗 |
-|---|---|---|---|---|---|
-| 每 5 分钟定时 Routine | 否（间隙照样冻结） | 5~30 分钟 | 5~30 分钟 | 极高 | 最高 |
-| `bot-keepalive` + 15 分钟定时 | 是 | ≤ 15 分钟 | ≤ 15 分钟 | ~2.3M–3.1M / 天（96 次） | ~4.1M–4.9M+ / 天 |
-| `bot-keepalive` + 本地守护 + 60 分钟定时 | 是 | **≤ 60 秒（0 Token）** | ≤ 60 分钟 | ~0.6M–0.8M / 天（24 次） | ~2.4M–2.6M / 天 |
-| **`bot-keepalive` + 方案 A（本地守护 + `frps` Webhook）** | **是** | **≤ 60 秒（0 Token）** | **1~3 分钟** | **≈ 0 / 天（仅故障触发）** | **~1.8M / 天** *（干净主会话）* |
-
-### 快速落地步骤
-
-1. **云电脑内**：参考上方 `START_SCRIPT` 模板，同时幂等拉起业务 wrapper、`frpc` 和 `local-guard.sh`。
-2. **Grok Bot 主会话**：新建名为 `keepalive-webhook-heal` 的 **Webhook 触发 Routine**（不要开定时），触发后执行 `check-and-heal.sh` 并在 `WAKE_PARENT` 时调用 `WakeParent`；去 Grok 桌面端复制 Webhook URL 和 Key（仅显示一次）。
-3. **外网 `frps` VPS**：把 `frps-webhook-watchdog.sh` 放到 `/usr/local/bin/`，密钥写入 `chmod 600 /etc/grok-watchdog.env`，先带 `--dry-run` 试跑确认，再写入每分钟 `crontab`；验证无误后即可删掉旧的定时 Routine。
-
-## License
-
-MIT
+在仓库根目录执行 `python3 -m unittest discover -s tests -v` 可运行全部离线回归。采用 [MIT 许可证](LICENSE)。
