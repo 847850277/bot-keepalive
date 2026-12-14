@@ -89,22 +89,27 @@ def connections(pid, port):
             yield int(timer[1]) if timer and int(fields[2]) else 0
 
 def tunnel_state(p, config, age):
+    matched, state, failures = False, "starting", 0
     with Path(config["log"]).expanduser().open("rb") as log:
         info = os.fstat(log.fileno())
         if info.st_mtime + 1 < time.time() - age:
             return "unknown"
-        log.seek(max(0, info.st_size - 1048576))
-        parts = re.split(rb"Starting language server process with pid (\d+)\b", log.read(1048576))
-    if len(parts) < 3 or int(parts[-2]) != p.pid:
+        for line in log:
+            if b"Starting language server process with pid " in line:
+                m = re.search(rb"Starting language server process with pid (\d+)\b", line)
+                if m:
+                    matched = int(m[1]) == p.pid
+                    state, failures = "starting", 0
+            elif not matched:
+                continue
+            elif b"Connection status: Connected" in line:
+                state, failures = "healthy", 0
+            elif b"Connection status: Failed before open" in line:
+                state, failures = "disconnected", failures + 1
+            elif b"Connection ended" in line or b"No inbound traffic from server" in line:
+                state = "disconnected"
+    if not matched:
         return "unknown"
-    state, failures = "starting", 0
-    for line in parts[-1].splitlines():
-        if b"Connection status: Connected" in line:
-            state, failures = "healthy", 0
-        elif b"Connection status: Failed before open" in line:
-            state, failures = "disconnected", failures + 1
-        elif b"Connection ended" in line or b"No inbound traffic from server" in line:
-            state = "disconnected"
     retrans = max(connections(p.pid, 443), default=0)
     if state == "disconnected":
         if failures >= config.get("failures", 4) or retrans >= config.get("retrans", 6):

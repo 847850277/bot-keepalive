@@ -469,6 +469,7 @@ k.Keeper(k.Path({str(self.config)!r})).guard()
                     (other + self.failure * 5 + self.marker, "starting"),
                     (self.marker + self.failure * 4 + self.marker + self.connected, "healthy"),
                     (self.marker + self.failure * 4 + self.connected, "healthy"),
+                    (self.marker + self.connected + ("noise line\n" * 120000), "healthy"),
                     (self.marker + self.connected + "No inbound traffic from server\n", "wedged")]:
                 with self.subTest(text=text):
                     self.log.write_text(text)
