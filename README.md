@@ -9,9 +9,11 @@
 
 ## 1. 云电脑
 
-两端使用 Linux 和 Python 3.8+ 标准库。云电脑需要 `/proc`，连接检测使用 iproute2 的 `ss`。
+两端使用 Linux 和 Python 3.8+ 标准库。云电脑需要可读的 `/proc`（包括 `/proc/locks`），连接检测使用 iproute2 的 `ss`。
+**已有 guard 和 VPS timer 的升级**只需在各自目标目录内用临时文件原子替换两个脚本，保留配置和状态，跳过首次安装与切换步骤。
+下一轮 `ensure --local` 和 timer 即使用新版。当前 `wait` 可自然结束，旧 guard 的 HTTP 处理逻辑在其下次启动时更新，期间新版自愈进程会清除已失去持锁者的遗留心跳。
 若只将 VPS 的旧 cron 迁移到 systemd，直接按第 3 节和第 4 节的 VPS 步骤操作，云电脑上的进程和当前 `wait` 保持运行。
-首次从旧版云电脑脚本或定时 Routine 切换时，先停用旧定时任务，停止旧 guard、wrapper 和 frpc，移出旧服务登记，保留一次性任务。
+仅首次从定时 Routine 迁移至 Webhook 接力时，先停用旧定时任务，停止旧 guard、wrapper 和 frpc，移出旧服务登记，保留一次性任务。
 在仓库根目录执行下列命令（如需手动在聊天中接管，也可将 [SKILL.md](skills/bot-keepalive/SKILL.md) 保存为 Grok Bot 技能）：
 
 ```sh
@@ -40,11 +42,13 @@ install -m 755 skills/bot-keepalive/scripts/keepalive.py ~/.keepalive/
   参数需与 `/proc/PID/cmdline` 一致。frpc 到 `frps_port` 的连接失效后，重启间隔至少 60 秒。
 - `/health` 每次请求都读取最新配置，本机自愈进程每次启动也会重读。建议在同一目录原子替换配置，保持权限为 `0600`。
   更改 `health_port` 需要重启 guard 重新绑定端口。正在运行的 `wait` 在本次命令结束前沿用启动时的配置。
-- `wait.lock` 用于单实例互斥，`watcher.lock` 保存每 5 秒原子更新的心跳。并发的第二个 `wait` 返回 `DONE`，不会写入或删除当前心跳。
-  同一次系统启动内，心跳年龄在 0 到 `watcher_ttl` 秒之间（含两端）为健康。示例使用 90 秒，省略时为 60 秒。
-- 不需要业务隧道回收时删掉 `tunnel`。叶进程须在当前 wrapper 树内、同 UID、唯一且已启动 90 秒。
-  日志中最后一段启动记录须匹配该 PID。连续 4 次连接失败，或断线且 443 端口重传达 6 次时才回收。
-  缺少 `ss`、无法读日志或身份不明时返回 `unknown`，跳过回收。
+- `wait.lock` 用于单实例互斥，`watcher.lock` 每 5 秒原子更新。并发的第二个 `wait` 返回 `DONE`，不会写入或删除当前心跳。
+  健康要求同一次启动、心跳在 `watcher_ttl` 内（示例 90 秒，默认 60 秒）且前台锁仍被持有。新心跳还核对持锁 PID 和单调时钟，兼容旧心跳。
+- 不需要业务隧道回收时可省略 `tunnel`。下列阈值均可在 `tunnel` 内单独覆盖，时间单位为秒。
+  - 只检查当前 wrapper 树内同 UID、唯一且日志匹配的叶进程。启动保护 `min_age=90`，首次观察断连后再等 `grace=90`。墙钟与单调时钟的相对偏移跳变至少 `vm_pause_threshold=5` 时，另保护 `vm_resume_grace=120`。保护期返回 `starting`，重连清零。
+  - 保护期均结束后，当前断连段内累计 `failures=4` 次 `Failed before open`，或同一条 443 连接连续 `retrans_samples=3` 次达到 `retrans=6` 才回收。重传采样间隔至少 `sample_interval=10`，优先按日志中的隧道对端筛选，排除已识别的模型连接。缺少 `ss` 或日志不匹配时跳过回收。
+  - `SIGTERM` 后等待 `term_timeout=2`（可设 1–3），必要时升级为 `SIGKILL`。回收后报告 `restarting`，给 wrapper `restart_grace=12` 等待重拉，期间保持 `ok=false`。剩余时间不足的本地检查会推迟回收。
+- `tunnel.json` 跨轮保存观测结果，`status` 和 `/health` 只读。配置目录的 `audit.log` 仅记录状态变化、时钟跳变、回收和异常，权限 `0600`，默认 64 KiB，保留一份 `.1`，可用顶层 `audit_limit` 覆盖字节数。
 - 一次性 job 在 `~/.keepalive/jobs/任务名` 中登记一行 `PID 绝对工作目录`。仅运行 job 时可省略 `service`。
   `wait` 只将已退出或有 `DONE`、`FAILED` 文件的 job 移入 `ended/`。服务崩溃时 watcher 继续等待。
 
@@ -104,9 +108,10 @@ install -m 0755 skills/bot-keepalive/scripts/watchdog.py /usr/local/bin/watchdog
 - 也可用 `"mode": "ssh", "host": "127.0.0.1", "port": 2222` 替换前两项，仅验证 SSH banner。SSH 模式无法检查业务和心跳；HTTP 模式会核验状态码与 JSON，收到维护信号后持续暂停。
 - 连续失败 2 次触发下一棒，连续成功 3 次（约 60 秒）才清零本次故障的尝试次数。恢复后若状态未变化，健康探测跳过 `state.json` 写入。过期记录仍会清理，每次 POST 前仍会持久化计数并 `fsync`。
 - 默认探测超时 5 秒，Webhook 请求超时 8 秒，systemd 限制每次执行为 15 秒。超时和拒绝同样占用额度。
-- 全局冷却 900 秒（15 分钟），滚动 24 小时最多 45 次（正常接力约 31 次/天，预留约 14 次异常自愈余量）。单次故障尝试 3 次后熔断，持续故障每隔 6 小时允许半开试探一次，仍受冷却与预算限制。
+- 已确认恢复后，下一次接管沿用 `cooldown=900`，从上次预留 POST 计时。若尚未确认恢复（含 Webhook 返回 200）且连续失败再次满足阈值，按 `retry_cooldown=120` 秒补偿重试，间隔不超过配置的普通冷却。两项均可选。
+- 示例配置滚动 24 小时最多 45 次（正常接力约 31 次/天）。同一次故障含首次共 `max_attempts=3` 次后熔断，持续故障每隔 6 小时允许半开试探一次，仍受普通冷却与预算限制。
 - HTTP 401/403 立即熔断，修正密钥后执行 `--reset` 解除。恢复与 `--reset` 均保留冷却和预算记录。
-- 省略配置时，脚本默认连续失败 3 次、每日预算 6 次、普通熔断后不自动重试。默认状态目录 `~/.local/state/bot-keepalive` 权限为 `0700`；状态文件损坏时会停止发送，请保留并排查原记录。
+- 省略配置时，脚本默认连续失败 3 次、每日预算 6 次、普通熔断后不自动重试。默认状态目录 `~/.local/state/bot-keepalive` 权限为 `0700`。沿用原七字段 `state.json`（`0600`），无需迁移。状态文件损坏时会停止发送，请保留并排查原记录。
 
 ## 4. 验证与切换
 

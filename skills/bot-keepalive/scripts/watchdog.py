@@ -8,8 +8,8 @@ import socket
 import urllib.request
 from urllib.parse import urlsplit
 
-LIMITS = dict(fail_threshold=3, recovery_threshold=3, cooldown=900, max_attempts=3,
-              budget=6, half_open=0, timeout=5)
+LIMITS = dict(fail_threshold=3, recovery_threshold=3, cooldown=900, retry_cooldown=120,
+              max_attempts=3, budget=6, half_open=0, timeout=5)
 EMPTY = dict(fail=0, success=0, attempts=0, last=0, history=[], auth=False, paused=False)
 LOG_LIMIT = 64 * 1024
 POST_TIMEOUT = 8  # Leave room for the default 5s probe within the service's 15s timeout.
@@ -50,9 +50,14 @@ def probe(c):
 
 def read_state(path):
     try:
-        s = json.loads(path.read_text())
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return EMPTY.copy()
+    with os.fdopen(fd) as f:
+        info = os.fstat(fd)
+        if info.st_mode != stat.S_IFREG | 0o600 or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise ValueError("state requires a private 0600 file")
+        s = json.load(f)
     if (not isinstance(s, dict) or s.keys() != EMPTY.keys()
             or any(type(s[k]) is not type(v) for k, v in EMPTY.items())
             or any(type(n) is not int or not 0 <= n < 2**63
@@ -81,7 +86,12 @@ def decide(c, s, result, now):
     can_retry = c["half_open"] and elapsed >= c["half_open"]
     if s["auth"] or (s["attempts"] >= c["max_attempts"] and not can_retry):
         return "breaker"
-    if (s["last"] or s["history"]) and elapsed < c["cooldown"]:
+    # The original seven fields already track an unconfirmed handoff. A POST
+    # (even HTTP 200) is not recovery. Half-open probes keep the normal floor.
+    cooldown = c["cooldown"]
+    if 0 < s["attempts"] < c["max_attempts"]:
+        cooldown = min(cooldown, c["retry_cooldown"])
+    if (s["last"] or s["history"]) and elapsed < cooldown:
         return "cooldown"
     if len(s["history"]) >= c["budget"]:
         return "budget"
@@ -93,11 +103,16 @@ def tick(c, path, directory, mode):
     s = read_state(path)
 
     def save():
-        with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as tmp:
-            json.dump(s, tmp)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-        os.replace(tmp.name, path)
+        tmp = tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False)
+        try:
+            with tmp:
+                json.dump(s, tmp)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp.name, path)
+        except BaseException:
+            Path(tmp.name).unlink(missing_ok=True)
+            raise
         os.fsync(directory)
 
     if mode in ("pause", "resume", "reset"):
