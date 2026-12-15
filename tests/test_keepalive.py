@@ -517,6 +517,37 @@ k.Keeper(k.Path({str(self.config)!r})).guard()
         self.k.c.pop("tunnel")
         self.assertEqual(self.k.tunnel(None, True), "disabled")
 
+    def test_quiet_hours_pauses_wait_and_check(self):
+        self.k.c["service"] = self.sleeper
+        self.k.c["quiet_hours"] = ["00:00", "06:55"]
+        self.k.c["quiet_tz_offset"] = 480
+        # 2026-12-15 00:00:00 +08:00 == 2026-12-14 16:00:00 UTC
+        t_0000 = 1797264000
+        t_2359 = t_0000 - 60
+        t_0654 = t_0000 + 6 * 3600 + 54 * 60
+        t_0655 = t_0000 + 6 * 3600 + 55 * 60
+        self.assertFalse(self.k.in_quiet_hours(t_2359))
+        self.assertTrue(self.k.in_quiet_hours(t_0000))
+        self.assertTrue(self.k.in_quiet_hours(t_0654))
+        self.assertFalse(self.k.in_quiet_hours(t_0655))
+
+        # Cross-midnight window 23:30 - 07:00
+        self.k.c["quiet_hours"] = ["23:30", "07:00"]
+        self.assertFalse(self.k.in_quiet_hours(t_0000 - 31 * 60))
+        self.assertTrue(self.k.in_quiet_hours(t_0000 - 30 * 60))
+        self.assertTrue(self.k.in_quiet_hours(t_0000 + 3600))
+        self.assertFalse(self.k.in_quiet_hours(t_0000 + 7 * 3600))
+
+        # During quiet hours: wait returns DONE & unlinks watcher.lock; check returns maintenance=True, action=NONE
+        self.k.c["quiet_hours"] = ["00:00", "06:55"]
+        self.k.beat("watcher.lock")
+        with patch.object(ka.time, "time", return_value=t_0000 + 60):
+            self.assertEqual(self.k.wait(10), "DONE")
+            self.assertFalse((self.root / "watcher.lock").exists())
+            state = self.k.check(heal=True)
+            self.assertTrue(state["maintenance"])
+            self.assertEqual(state["action"], "NONE")
+
 
 if __name__ == "__main__":
     unittest.main()

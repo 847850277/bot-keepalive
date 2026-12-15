@@ -2,6 +2,7 @@
 """Linux cloud computer supervisor and foreground watcher wait."""
 import argparse
 from collections import namedtuple
+from datetime import datetime, timedelta, timezone
 import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -233,8 +234,28 @@ class Keeper:
                 time.sleep(.05)
         return "failed"
 
+    def in_quiet_hours(self, now=None):
+        window = self.c.get("quiet_hours")
+        if not isinstance(window, list) or len(window) != 2:
+            return False
+        try:
+            sh, sm = (int(x) for x in str(window[0]).split(":", 1))
+            eh, em = (int(x) for x in str(window[1]).split(":", 1))
+            if not (0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= eh <= 23 and 0 <= em <= 59):
+                return False
+        except ValueError:
+            return False
+        offset = self.c.get("quiet_tz_offset")
+        tz = timezone(timedelta(minutes=offset)) if type(offset) is int else None
+        dt = datetime.fromtimestamp(time.time() if now is None else now, tz)
+        cur, start, end = dt.hour * 60 + dt.minute, sh * 60 + sm, eh * 60 + em
+        if start == end:
+            return False
+        return (start <= cur < end) if start < end else (cur >= start or cur < end)
+
     def check(self, heal=False, local=False):
-        maintenance = self.stopped.exists() or not (self.c.get("service") or any(self.jobs()))
+        maintenance = (self.stopped.exists() or self.in_quiet_hours()
+                       or not (self.c.get("service") or any(self.jobs())))
         heal = heal and not maintenance
         wrapper = self.live("service")
         service = bool(self.c.get("service"))
@@ -283,7 +304,7 @@ class Keeper:
 
     def wait(self, seconds):
         end = time.monotonic() + seconds
-        while not self.stopped.exists() and self.active():
+        while not self.stopped.exists() and not self.in_quiet_hours() and self.active():
             self.beat("watcher.lock")
             remaining = end - time.monotonic()
             if remaining <= 0:

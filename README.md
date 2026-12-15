@@ -107,5 +107,7 @@ curl -i http://127.0.0.1:18765/health
   此时 `ensure` 不拉起进程，`wait` 返回 DONE。若有 `stop_failed`，检查列出的进程。
 - 云电脑执行 `python3 ~/.keepalive/keepalive.py resume`，恢复 watcher 并确认健康。
   再在 VPS 执行 `/usr/local/bin/watchdog.py --config ~/.bot-watchdog.json --resume`。
+- 可选自动夜间休眠：在云电脑 `config.json` 增加 `"quiet_hours": ["00:00", "06:55"]` 与 `"quiet_tz_offset": 480`（UTC+8），
+  并在 VPS cron 配合 `59 23` 执行 `--pause`、`55 6` 执行 `--resume`（醒后 3 分钟内自动通过 Webhook 拉起云电脑）。
 
 在仓库根目录执行 `python3 -m unittest discover -s tests -v` 可运行全部离线回归。采用 [MIT 许可证](LICENSE)。
