@@ -1,0 +1,3 @@
+CRON_TZ=Asia/Shanghai
+TZ=Asia/Shanghai
+* * * * * root /usr/local/bin/watchdog.py --config /root/.bot-watchdog.json --log >/dev/null

@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 LIMITS = dict(fail_threshold=3, recovery_threshold=3, cooldown=900, max_attempts=3,
               budget=6, half_open=0, timeout=5)
 EMPTY = dict(fail=0, success=0, attempts=0, last=0, history=[], auth=False, paused=False)
+LOG_LIMIT = 64 * 1024
 
 # Only these transports. Never follow redirects or discard a maintenance 503 body.
 HTTP = urllib.request.OpenerDirector()
@@ -118,7 +119,28 @@ def tick(c, path, directory, mode):
         save()
     return f"HTTP {code}"
 
-def run(config, mode=None):
+def log_result(root, result):
+    """Called under the state directory lock. Never log arbitrary response text."""
+    if not re.fullmatch(r"debounce|cooldown|breaker|budget|paused|pause|resume|reset|network-error|HTTP [0-9]{3}", result):
+        return
+    line = (time.strftime("%Y-%m-%dT%H:%M:%S%z ") + result + "\n").encode("ascii")
+    path = root / "watchdog.log"
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if (info.st_mode != stat.S_IFREG | 0o600 or info.st_uid != os.getuid()
+                or info.st_nlink != 1):
+            raise ValueError("log requires a private 0600 file")
+        if info.st_size + len(line) > LOG_LIMIT:
+            path.replace(root / "watchdog.log.1")
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "ab") as f:
+        f.write(line)
+
+
+def run(config, mode=None, *, log=False):
     with config.open() as f:
         info = os.fstat(f.fileno())
         if info.st_mode != stat.S_IFREG | 0o600 or info.st_uid != os.getuid():
@@ -142,7 +164,10 @@ def run(config, mode=None):
         if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
             raise ValueError("state directory requires 0700")
         fcntl.flock(fd, fcntl.LOCK_EX)
-        return tick(c, path, fd, mode)
+        result = tick(c, path, fd, mode)
+        if log:
+            log_result(root, result)
+        return result
     finally:
         os.close(fd)
 
@@ -150,11 +175,12 @@ if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--log", action="store_true", help="log non-up results in the state directory")
     group = parser.add_mutually_exclusive_group()
     for option in ("dry-run", "pause", "resume", "reset"):
         group.add_argument("--" + option, action="store_const", dest="mode", const=option)
     args = parser.parse_args()
     try:
-        print(run(args.config, args.mode))
+        print(run(args.config, args.mode, log=args.log))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         parser.exit(1, "Watchdog stopped. Check configuration, permissions and state JSON.\n")

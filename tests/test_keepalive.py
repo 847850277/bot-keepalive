@@ -50,14 +50,14 @@ class WatchdogTests(Case):
                             webhook_url="https://webhook.invalid/private-path", key="private-key")
         self.configure(**self.options)
 
-    def tick(self, minute, probe="down", reply=202, mode=None):
+    def tick(self, minute, probe="down", reply=202, mode=None, log=False):
         with patch.object(wd, "probe", return_value=probe), patch.object(wd.time, "time", return_value=START + minute * 60):
             with patch.object(wd, "request") as post:
                 if isinstance(reply, BaseException):
                     post.side_effect = reply
                 else:
                     post.return_value = (reply, b"")
-                result = wd.run(self.config, mode)
+                result = wd.run(self.config, mode, log=log)
                 self.assertEqual(post.call_count, int(result.startswith("HTTP") or result == "network-error"))
                 return result
 
@@ -150,6 +150,62 @@ class WatchdogTests(Case):
         self.assertEqual(self.tick(29), "breaker")
         self.assertEqual(self.tick(30), "HTTP 202")
         self.assertEqual(self.tick(60), "budget")
+
+    def test_all_day_cron_and_six_hour_retry(self):
+        cron = (SCRIPTS.parent / "bot-keepalive.cron").read_text().splitlines()
+        self.assertIn("CRON_TZ=Asia/Shanghai", cron)
+        jobs = [line.split() for line in cron if line and not line.startswith(("#", "TZ=", "CRON_TZ="))]
+        self.assertEqual(jobs, [["*"] * 5 + ["root", "/usr/local/bin/watchdog.py", "--config",
+                                             "/root/.bot-watchdog.json", "--log", ">/dev/null"]])
+        self.configure(**self.options, fail_threshold=2, budget=45, cooldown=900, half_open=21600)
+        self.assertEqual(self.tick(0), "debounce")
+        for minute in (1, 16, 31):
+            self.assertEqual(self.tick(minute), "HTTP 202")
+        self.assertEqual(self.tick(390), "breaker")
+        self.assertEqual(self.tick(391, reply=403), "HTTP 403")
+        self.assertEqual(self.tick(751), "breaker")
+
+    def test_log_is_opt_in_redacted_and_dry_run_never_writes(self):
+        log = self.directory / "watchdog.log"
+        self.assertEqual(self.tick(0, mode="dry-run", log=True), "dry-run debounce")
+        self.assertFalse(self.directory.exists())
+        self.tick(0)
+        self.tick(1, "up", log=True)
+        self.assertFalse(log.exists())
+        self.tick(2, log=True)
+        self.tick(3, log=True)
+        self.tick(4, reply=200, log=True)
+        self.tick(5, mode="pause", log=True)
+        self.tick(6, mode="resume", log=True)
+        self.tick(7, "up", log=True)
+        self.tick(8, mode="dry-run", log=True)
+        wd.log_result(self.directory, "HTTP 200\n" + self.options["webhook_url"])
+        wd.log_result(self.directory, self.options["key"])
+        lines = log.read_text().splitlines()
+        self.assertEqual([line.split(" ", 1)[1] for line in lines],
+                         ["debounce", "debounce", "HTTP 200", "pause", "resume"])
+        for line in lines:
+            self.assertRegex(line, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4} ")
+        self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+
+    def test_log_rotation_and_symlink_protection(self):
+        self.tick(0, "up")
+        log = self.directory / "watchdog.log"
+        with patch.object(wd, "LOG_LIMIT", 48):
+            for result in ("network-error", "breaker", "HTTP 503", "cooldown"):
+                wd.log_result(self.directory, result)
+        previous = self.directory / "watchdog.log.1"
+        self.assertEqual(set(self.directory.glob("watchdog.log*")), {log, previous})
+        for path, result in [(log, "cooldown"), (previous, "HTTP 503")]:
+            self.assertTrue(path.read_text().endswith(" " + result + "\n"))
+            self.assertLessEqual(path.stat().st_size, 48)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        log.unlink()
+        before = self.path.read_bytes()
+        log.symlink_to(self.path)
+        with self.assertRaises(ValueError):
+            wd.log_result(self.directory, "debounce")
+        self.assertEqual(self.path.read_bytes(), before)
 
     def test_dry_run_is_read_only_and_redacted(self):
         def snapshot():
@@ -294,6 +350,55 @@ k.Keeper(k.Path({str(self.config)!r})).guard()
         self.k.stopped.touch()
         self.assertEqual(subprocess.check_output(args), b"DONE\n")
         self.assertFalse(beat.exists())
+
+    def test_competing_wait_cannot_replace_or_release_owner_heartbeat(self):
+        cmd = [sys.executable, str(SCRIPTS / "keepalive.py"), "wait", "--config", str(self.config)]
+        owner = subprocess.Popen(cmd + ["--seconds", "60"])
+        beat = self.root / "watcher.lock"
+        for _ in range(200):
+            if beat.exists():
+                break
+            time.sleep(.01)
+        self.assertTrue(beat.exists())
+        original = beat.read_bytes()
+        for extra in ([], ["--release"]):
+            self.assertEqual(subprocess.check_output(cmd + ["--seconds", "0"] + extra, timeout=2), b"DONE\n")
+            self.assertEqual(beat.read_bytes(), original)
+        self.assertIsNone(owner.poll())
+        owner.terminate()
+        owner.wait(timeout=2)
+        self.assertEqual(self.k.wait(0, release=True), "DONE")
+        self.assertFalse(beat.exists())
+
+    def test_four_foreground_rounds_release_after_46_minutes(self):
+        now = [0]
+        def advance(seconds):
+            now[0] += seconds
+        with patch.object(ka.time, "monotonic", lambda: now[0]), patch.object(ka.time, "sleep", advance):
+            for _ in range(3):
+                self.assertEqual(self.k.wait(720), "RUNNING")
+                self.assertTrue((self.root / "watcher.lock").exists())
+            self.assertEqual(self.k.wait(600, release=True), "DONE")
+        self.assertEqual(now[0], 46 * 60)
+        self.assertFalse((self.root / "watcher.lock").exists())
+
+    def test_health_reloads_ttl_and_quiet_hours_without_healing(self):
+        beat = self.root / "watcher.lock"
+        ka.atomic(beat, dict(boot_id=ka.BOOT, time=START - 90))
+        with patch.object(ka.time, "time", return_value=START), \
+                patch.object(ka.Keeper, "launch", side_effect=AssertionError), \
+                patch.object(ka.Keeper, "kill", side_effect=AssertionError):
+            self.assertEqual(json.loads(self.http()[1])["watcher"], "stale")
+            self.configure(service=self.sleeper, watcher_ttl=90)
+            self.assertEqual(json.loads(self.http()[1])["watcher"], "healthy")
+            self.configure(service=self.sleeper, quiet_hours=["00:00", "06:55"], quiet_tz_offset=480)
+            self.assertTrue(json.loads(self.http()[1])["maintenance"])
+            self.configure(service=self.sleeper, watcher_ttl=90)
+            self.assertFalse(json.loads(self.http()[1])["maintenance"])
+            self.config.write_text("{")
+            code, data = self.http()
+            self.assertEqual((code, json.loads(data)), (503, {"ok": False}))
+        self.assertTrue(beat.exists())
 
     def test_jobs_archive_but_service_survives_crash_and_done(self):
         jobs = self.root / "jobs"

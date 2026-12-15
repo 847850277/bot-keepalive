@@ -303,6 +303,15 @@ class Keeper:
         return running
 
     def wait(self, seconds, release=False):
+        # watcher.lock is replaced on every heartbeat. Lock a stable inode instead.
+        with (self.root / "wait.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return "DONE"
+            return self._wait(seconds, release)
+
+    def _wait(self, seconds, release):
         end = time.monotonic() + seconds
         while not self.stopped.exists() and not self.in_quiet_hours() and self.active():
             self.beat("watcher.lock")
@@ -348,7 +357,12 @@ class Health(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path != "/health":
             return self.send_error(404)
-        state = self.server.keeper.check()
+        # Match the fresh config seen by each local worker without mutating the
+        # long-lived guard or sharing a mutable config between HTTP threads.
+        try:
+            state = Keeper(self.server.keeper.path).check()
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            state = {"ok": False}
         body = json.dumps(state).encode()
         self.send_response(200 if state["ok"] else 503)
         self.send_header("Content-Type", "application/json")
