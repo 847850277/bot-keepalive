@@ -264,7 +264,7 @@ class Keeper:
         states = dict(wrapper="healthy" if wrapper else ("failed" if service else "disabled"),
                       frpc=self.frpc(heal), tunnel=self.tunnel(wrapper, heal),
                       guard=self.ensure_guard() if heal and not local else self.guard_state(),
-                      watcher=self.heartbeat("watcher.lock", 180))
+                      watcher=self.heartbeat("watcher.lock", self.c.get("watcher_ttl", 60)))
         ok = not maintenance and all(v in ("healthy", "disabled") for v in states.values())
         return dict(states, maintenance=maintenance, ok=ok,
                     action="NONE" if maintenance or ok else "WAKE_PARENT")
@@ -302,12 +302,15 @@ class Keeper:
                 job.replace(self.root / "ended" / job.name)
         return running
 
-    def wait(self, seconds):
+    def wait(self, seconds, release=False):
         end = time.monotonic() + seconds
         while not self.stopped.exists() and not self.in_quiet_hours() and self.active():
             self.beat("watcher.lock")
             remaining = end - time.monotonic()
             if remaining <= 0:
+                if release:
+                    (self.root / "watcher.lock").unlink(missing_ok=True)
+                    return "DONE"
                 return "RUNNING"
             time.sleep(min(5, remaining))
         (self.root / "watcher.lock").unlink(missing_ok=True)
@@ -361,13 +364,14 @@ if __name__ == "__main__":
     parser.add_argument("command", choices=["ensure", "guard", "wait", "stop", "resume", "status"])
     parser.add_argument("--config", type=Path, default=Path("~/.keepalive/config.json"))
     parser.add_argument("--seconds", type=int, default=720)
+    parser.add_argument("--release", action="store_true")
     parser.add_argument("--local", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     keeper = Keeper(args.config)
     if args.command == "guard":
         keeper.guard()
     elif args.command == "wait":
-        print(keeper.wait(args.seconds))
+        print(keeper.wait(args.seconds, release=args.release))
     else:
         state = keeper.check() if args.command == "status" else keeper.manage(args.command, args.local)
         print(json.dumps(state))

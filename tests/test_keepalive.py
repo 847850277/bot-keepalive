@@ -284,11 +284,13 @@ k.Keeper(k.Path({str(self.config)!r})).guard()
         old = beat.stat().st_ino
         self.assertEqual(self.k.wait(0), "RUNNING")
         self.assertNotEqual(beat.stat().st_ino, old)
-        self.assertEqual(self.k.heartbeat("watcher.lock", 180), "healthy")
-        for boot, age in [("old", 0), (ka.BOOT, 181), (ka.BOOT, -3600)]:
+        self.assertEqual(self.k.heartbeat("watcher.lock", 60), "healthy")
+        for boot, age in [("old", 0), (ka.BOOT, 61), (ka.BOOT, -3600)]:
             ka.atomic(beat, dict(boot_id=boot, time=time.time() - age))
             self.assertEqual(self.k.check()["watcher"], "stale")
             self.assertEqual(self.k.check()["action"], "WAKE_PARENT")
+        self.assertEqual(subprocess.check_output(args + ["--release"]), b"DONE\n")
+        self.assertFalse(beat.exists())
         self.k.stopped.touch()
         self.assertEqual(subprocess.check_output(args), b"DONE\n")
         self.assertFalse(beat.exists())
