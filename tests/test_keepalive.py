@@ -68,8 +68,8 @@ class WatchdogTests(Case):
 
     def test_24h_timeout_and_flapping(self):
         posts = [m for m in range(1440) if self.tick(m, reply=TimeoutError()) == "network-error"]
-        self.assertEqual(posts, [2, 4, 6])
-        self.assertEqual(self.state()["attempts"], 3)
+        self.assertEqual(posts, [2, 4, 9, 24, 54])
+        self.assertEqual(self.state()["attempts"], 5)
         self.assertEqual(self.state()["history"], [START + m * 60 for m in posts])
         # A new outage every six minutes, with full recoveries and failed POSTs.
         posts = []
@@ -95,9 +95,55 @@ class WatchdogTests(Case):
             with patch.object(wd.time, "time", return_value=START + 120), self.assertRaises(SystemExit):
                 wd.run(self.config)
         self.assertEqual(self.tick(3), "cooldown")
-        self.assertEqual(self.tick(17, reply=OSError()), "network-error")
-        self.assertEqual(self.tick(32, reply=503), "HTTP 503")
-        self.assertEqual(self.tick(47), "breaker")
+        self.assertEqual(self.tick(4, reply=OSError()), "network-error")
+        self.assertEqual(self.tick(8, seconds=59), "cooldown")
+        self.assertEqual(self.tick(9, reply=503), "HTTP 503")
+        self.assertEqual(self.tick(24), "HTTP 202")
+        self.assertEqual(self.tick(54), "HTTP 202")
+        self.assertEqual(self.tick(55), "breaker")
+
+    def test_default_backoff_and_hourly_half_open(self):
+        self.configure(**self.options, fail_threshold=1, half_open=3600, budget=7)
+        times = [0, 2, 7, 22, 52]
+        for attempt, minute in enumerate(times, 1):
+            if minute:
+                self.assertEqual(self.tick(minute - 1, seconds=59), "cooldown")
+            self.assertEqual(self.tick(minute, reply=200), "HTTP 200")
+            self.assertEqual(self.state()["attempts"], attempt)
+        self.assertEqual(self.state()["history"], [START + m * 60 for m in times])
+        self.assertEqual(self.tick(52, seconds=1), "breaker")
+        for minute in (112, 172):
+            self.assertEqual(self.tick(minute - 1, seconds=59), "breaker")
+            self.assertEqual(self.tick(minute), "HTTP 202")
+        self.assertEqual(self.tick(232), "budget")
+        self.assertEqual(self.state()["attempts"], 7)
+
+    def test_custom_backoff_overrides_fixed_interval_and_repeats_last_step(self):
+        self.configure(**self.options, fail_threshold=1, max_attempts=6, cooldown=10,
+                       retry_cooldown=3, retry_backoff=[5, 17])
+        for t in (0, 5, 22, 39, 56, 73):
+            if t:
+                self.assertEqual(self.tick(0, seconds=t - 1), "cooldown")
+            self.assertEqual(self.tick(0, seconds=t), "HTTP 202")
+        self.assertEqual(self.tick(2), "breaker")
+
+    def test_legacy_fixed_interval_keeps_normal_cooldown_cap(self):
+        self.configure(**self.options, fail_threshold=1, cooldown=60, retry_cooldown=120)
+        for minute in range(5):
+            if minute:
+                self.assertEqual(self.tick(minute - 1, seconds=59), "cooldown")
+            self.assertEqual(self.tick(minute), "HTTP 202")
+        self.assertEqual(self.tick(5), "breaker")
+
+    def test_invalid_backoff_rejected_before_probe_or_state_creation(self):
+        with patch.object(wd, "probe", side_effect=AssertionError), \
+                patch.object(wd, "request", side_effect=AssertionError):
+            for bad in (None, False, 120, "120", {}, [], [0], [-1], [True], [False],
+                        [1.0], ["120"], [120, None], [120, 0], [120, [300]]):
+                self.configure(**self.options, retry_cooldown=60, retry_backoff=bad)
+                with self.subTest(value=bad), self.assertRaisesRegex(ValueError, "^invalid config$"):
+                    wd.run(self.config, log=True)
+                self.assertFalse(self.directory.exists())
 
     def test_legacy_seven_fields_retry_and_recovery(self):
         # Literal state written by the previous release, independent of wd.EMPTY.
@@ -126,8 +172,23 @@ class WatchdogTests(Case):
         self.assertEqual(self.state()["history"], [START, START + 120, START + 1020])
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
 
+    def test_upgrade_continues_old_three_attempt_outage_without_reset(self):
+        old = dict(fail=14, success=0, attempts=3, last=START,
+                   history=[START - 240, START - 120, START], auth=False, paused=False)
+        self.directory.mkdir(mode=0o700)
+        self.path.write_text(json.dumps(old))
+        self.path.chmod(0o600)
+        self.assertEqual(self.tick(14, seconds=59), "cooldown")
+        self.assertEqual(self.tick(15), "HTTP 202")
+        self.assertEqual(self.tick(44, seconds=59), "cooldown")
+        self.assertEqual(self.tick(45), "HTTP 202")
+        self.assertEqual(self.tick(46), "breaker")
+        self.assertEqual(json.loads(self.path.read_bytes()),
+                         dict(old, fail=19, attempts=5, last=START + 2700,
+                              history=old["history"] + [START + 900, START + 2700]))
+
     def test_retry_requires_down_streak_and_unconfirmed_handoff(self):
-        self.configure(**self.options, fail_threshold=2, retry_cooldown=90)
+        self.configure(**self.options, fail_threshold=2, retry_cooldown=90, max_attempts=3)
         self.assertEqual(self.tick(0), "debounce")
         self.assertEqual(self.tick(0, seconds=20, reply=200), "HTTP 200")
         self.assertEqual(self.tick(1, "up"), "up")
@@ -275,13 +336,15 @@ class WatchdogTests(Case):
 
     def test_all_day_six_hour_retry(self):
         self.configure(**self.options, fail_threshold=2, budget=45, cooldown=900, half_open=21600)
-        outcomes = [self.tick(0, seconds=t) for t in range(0, 300, 20)]
-        self.assertEqual(outcomes, ["debounce", "HTTP 202"] + ["cooldown"] * 5
-                         + ["HTTP 202"] + ["cooldown"] * 5 + ["HTTP 202", "breaker"])
-        self.assertEqual(self.state()["history"], [START + t for t in (20, 140, 260)])
-        self.assertEqual(self.tick(364), "breaker")
-        self.assertEqual(self.tick(364, seconds=20, reply=403), "HTTP 403")
-        self.assertEqual(self.tick(724, seconds=20), "breaker")
+        times = (20, 140, 440, 1340, 3140)
+        self.assertEqual(self.tick(0), "debounce")
+        for t in range(20, 3141, 20):
+            self.assertEqual(self.tick(0, seconds=t), "HTTP 202" if t in times else "cooldown")
+        self.assertEqual(self.state()["history"], [START + t for t in times])
+        self.assertEqual(self.tick(52, seconds=40), "breaker")
+        self.assertEqual(self.tick(412), "breaker")
+        self.assertEqual(self.tick(412, seconds=20, reply=403), "HTTP 403")
+        self.assertEqual(self.tick(772, seconds=20), "breaker")
 
     def test_log_is_opt_in_redacted_and_dry_run_never_writes(self):
         log = self.directory / "watchdog.log"

@@ -8,8 +8,9 @@ import socket
 import urllib.request
 from urllib.parse import urlsplit
 
-LIMITS = dict(fail_threshold=3, recovery_threshold=3, cooldown=900, retry_cooldown=120,
-              max_attempts=3, budget=6, half_open=0, timeout=5)
+LIMITS = dict(fail_threshold=3, recovery_threshold=3, cooldown=900,
+              max_attempts=5, budget=6, half_open=0, timeout=5)
+DEFAULT_RETRY_BACKOFF = [120, 300, 900, 1800]
 EMPTY = dict(fail=0, success=0, attempts=0, last=0, history=[], auth=False, paused=False)
 LOG_LIMIT = 64 * 1024
 POST_TIMEOUT = 8  # Leave room for the default 5s probe within the service's 15s timeout.
@@ -18,6 +19,9 @@ POST_TIMEOUT = 8  # Leave room for the default 5s probe within the service's 15s
 HTTP = urllib.request.OpenerDirector()
 HTTP.add_handler(urllib.request.HTTPHandler())
 HTTP.add_handler(urllib.request.HTTPSHandler())
+
+class InvalidConfig(ValueError):
+    """Report a validation failure without printing configuration values."""
 
 def request(url, timeout, key=None):
     req = urllib.request.Request(url)
@@ -86,11 +90,15 @@ def decide(c, s, result, now):
     can_retry = c["half_open"] and elapsed >= c["half_open"]
     if s["auth"] or (s["attempts"] >= c["max_attempts"] and not can_retry):
         return "breaker"
-    # The original seven fields already track an unconfirmed handoff. A POST
-    # (even HTTP 200) is not recovery. Half-open probes keep the normal floor.
+    # Count reservations since the last confirmed recovery, including timeouts.
+    # New incidents and half-open probes keep the normal cooldown.
     cooldown = c["cooldown"]
     if 0 < s["attempts"] < c["max_attempts"]:
-        cooldown = min(cooldown, c["retry_cooldown"])
+        if "retry_cooldown" in c and "retry_backoff" not in c:
+            cooldown = min(cooldown, c["retry_cooldown"])  # Legacy fixed interval.
+        else:
+            steps = c.get("retry_backoff", DEFAULT_RETRY_BACKOFF)
+            cooldown = steps[min(s["attempts"], len(steps)) - 1]
     if (s["last"] or s["history"]) and elapsed < cooldown:
         return "cooldown"
     if len(s["history"]) >= c["budget"]:
@@ -168,12 +176,16 @@ def run(config, mode=None, *, log=False):
             raise ValueError("config requires 0600")
         c = {**LIMITS, "mode": "http", **json.load(f)}
     hook = urlsplit(c["webhook_url"])
+    steps = c.get("retry_backoff", DEFAULT_RETRY_BACKOFF)
     if (any(type(c[k]) is not int or c[k] < int(k != "half_open") for k in LIMITS)
+            or not isinstance(steps, list) or not steps
+            or any(type(n) is not int or n < 1 for n in steps)
+            or "retry_cooldown" in c and (type(c["retry_cooldown"]) is not int or c["retry_cooldown"] < 1)
             or not re.fullmatch(r"[!-~]+", c["key"]) or hook.scheme != "https" or not hook.hostname
             or c["mode"] not in ("http", "ssh")
             or c["mode"] == "ssh" and not (type(c["port"]) is int and 0 < c["port"] < 65536)
             or c["mode"] == "http" and urlsplit(c["probe_url"]).scheme not in ("http", "https")):
-        raise ValueError("invalid config")
+        raise InvalidConfig("invalid config")
     root = Path(c.get("state_dir", "~/.local/state/bot-keepalive")).expanduser()
     path = root / "state.json"
     if mode == "dry-run":
@@ -203,5 +215,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         print(run(args.config, args.mode, log=args.log))
+    except InvalidConfig:
+        parser.exit(1, "Watchdog stopped (invalid config).\n")
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         parser.exit(1, "Watchdog stopped. Check configuration, permissions and state JSON.\n")
