@@ -12,6 +12,7 @@ LIMITS = dict(fail_threshold=3, recovery_threshold=3, cooldown=900, max_attempts
               budget=6, half_open=0, timeout=5)
 EMPTY = dict(fail=0, success=0, attempts=0, last=0, history=[], auth=False, paused=False)
 LOG_LIMIT = 64 * 1024
+POST_TIMEOUT = 8  # Leave room for the default 5s probe within the service's 15s timeout.
 
 # Only these transports. Never follow redirects or discard a maintenance 503 body.
 HTTP = urllib.request.OpenerDirector()
@@ -67,7 +68,9 @@ def decide(c, s, result, now):
         s["paused"] = True
         return "paused"
     if result == "up":
-        s.update(fail=0, success=s["success"] + 1)
+        s["fail"] = 0
+        if s["success"] < c["recovery_threshold"]:
+            s["success"] += 1
         if s["success"] >= c["recovery_threshold"]:
             s["attempts"] = 0
         return "up"
@@ -104,14 +107,17 @@ def tick(c, path, directory, mode):
         return mode
     if s["paused"]:
         return "paused"
+    previous = s.copy()
     result = decide(c, s, probe(c), int(time.time()))
     if mode == "dry-run":
         return "dry-run " + result
+    if result == "up" and s == previous:
+        return result
     save()  # Reserve the attempt durably before POST, including on timeout or crash.
     if result != "post":
         return result
     try:
-        code, _ = request(c["webhook_url"], 15, c["key"])
+        code, _ = request(c["webhook_url"], POST_TIMEOUT, c["key"])
     except (OSError, ValueError, http.client.HTTPException):
         return "network-error"
     if code in (401, 403):

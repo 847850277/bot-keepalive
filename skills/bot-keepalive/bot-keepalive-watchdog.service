@@ -1,0 +1,13 @@
+[Unit]
+Description=Probe bot health and trigger the keepalive Webhook if needed
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Environment=TZ=Asia/Shanghai
+ExecStart=/usr/local/bin/watchdog.py --config /root/.bot-watchdog.json --log
+TimeoutStartSec=15s
+StandardOutput=null
+StandardError=journal

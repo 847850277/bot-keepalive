@@ -4,13 +4,14 @@
 
 - **零后台子代理、无需常驻主会话、不依赖 `WakeParent`**：每次由外网 VPS 触发 Webhook Routine，以全新的约 18K 固定上下文（零膨胀、命中缓存）执行一次 `ensure` 与 4 轮前台 `wait`（共 46 分钟），随后主动释放心跳并静默退出。
 - **本机 0 Token 自愈**：`guard` 守护进程每 12 秒检查 `wrapper`、`frpc` 和可选业务隧道，单次自愈限时 9 秒，全程不消耗模型额度。
-- **约 2 分钟无缝交班**：外网 VPS 每分钟通过 `frps` 探测 `/health`。第 46 分钟心跳释放后，连续 2 次探测失败（约 2 分钟，远小于云电脑约 5 分钟闲置休眠阈值）即触发下一棒 Webhook，业务连接零中断。
-- **极低额度消耗**：每天仅触发约 30 次 Webhook，单轮缓存命中约 0.01 美元，每 48 分钟一棒约 0.07 美元（约 0.09 美元/小时，7×24 全天约 2.1 美元），相比后台子代理轮询方案节省约 95% 额度。
+- **交班目标为 30–50 秒**。外网 VPS 每 20 秒通过 `frps` 探测 `/health`。第 46 分钟释放心跳后，连续 2 次探测失败即触发下一棒 Webhook（约 20–40 秒），为新 Routine 启动留出时间。实测云电脑闲置约 60–90 秒就可能休眠。
+- **额度估算**。每棒约 47 分钟，全天约触发 31 次 Webhook。按每棒约 0.07 美元估算，约为 0.09 美元/小时、2.2 美元/天。
 
 ## 1. 云电脑
 
 两端使用 Linux 和 Python 3.8+ 标准库。云电脑需要 `/proc`，连接检测使用 iproute2 的 `ss`。
-从旧版或定时 Routine 切换时，先停用旧 cron 和定时 Routine，停止旧 guard、wrapper 和 frpc，移出旧服务登记，保留一次性任务。
+若只将 VPS 的旧 cron 迁移到 systemd，直接按第 3 节和第 4 节的 VPS 步骤操作，云电脑上的进程和当前 `wait` 保持运行。
+首次从旧版云电脑脚本或定时 Routine 切换时，先停用旧定时任务，停止旧 guard、wrapper 和 frpc，移出旧服务登记，保留一次性任务。
 在仓库根目录执行下列命令（如需手动在聊天中接管，也可将 [SKILL.md](skills/bot-keepalive/SKILL.md) 保存为 Grok Bot 技能）：
 
 ```sh
@@ -72,14 +73,19 @@ remotePort = 18765
 | 1–3 | `python3 ~/.keepalive/keepalive.py wait`（默认 720 秒） | `760000` | 返回 `RUNNING` 立即进入下一轮；返回 `DONE` 立即静默退出 |
 | 4 | `python3 ~/.keepalive/keepalive.py wait --seconds 600 --release` | `640000` | 释放心跳并返回 `DONE`，静默结束本棒，等待 VPS 接棒 |
 
-- **为什么用 46 分钟 + `--release`**：Grok Bot 单回合硬上限为 50 分钟，4 轮共等待 2760 秒（46 分钟），留出约 4 分钟执行与网络缓冲；第 4 轮结束时主动删除 `watcher.lock`，VPS 在 2 分钟内即触发下一棒，避免云电脑触及 5 分钟闲置休眠。
+- **46 分钟与 `--release`**。Grok Bot 单回合硬上限为 50 分钟，4 轮共等待 2760 秒（46 分钟），留出约 4 分钟执行与网络缓冲。第 4 轮结束时主动删除 `watcher.lock`，VPS 下次探测即可发现心跳缺失，无需等 `watcher_ttl` 到期。
 - **为什么不用后台子代理或 `WakeParent`**：后台子代理会触发平台每 10 分钟一次的父会话唤醒，导致上下文快速滚雪球；而在无人值守场景下，`WakeParent` 唤醒主会话不可靠且主会话上下文仍会持续增长。无状态 Webhook Routine 每次都是约 18K 干净上下文，彻底消除膨胀与唤醒失败问题。
 - 从 Routine 获取 POST URL 和 Bearer key，直接写入 VPS 配置。切勿把密钥留在命令行历史、聊天记录或仓库中。
 
 ## 3. 外网 frps VPS
 
-将 [watchdog.py](skills/bot-keepalive/scripts/watchdog.py) 安装到 `/usr/local/bin/watchdog.py`，权限 `0755`。
-下方的 cron 使用 root 运行。在 VPS 上创建 `/root/.bot-watchdog.json`，权限必须是 `0600`：
+VPS 需要 systemd。以 root 身份在仓库根目录安装 [watchdog.py](skills/bot-keepalive/scripts/watchdog.py)。
+
+```sh
+install -m 0755 skills/bot-keepalive/scripts/watchdog.py /usr/local/bin/watchdog.py
+```
+
+首次安装时创建 `/root/.bot-watchdog.json`，权限必须是 `0600`。升级时保留现有配置和状态文件，核对下方阈值即可。
 
 ```json
 {
@@ -88,6 +94,7 @@ remotePort = 18765
   "webhook_url": "https://example.invalid/your-routine",
   "key": "REPLACE_ME",
   "fail_threshold": 2,
+  "recovery_threshold": 3,
   "budget": 45,
   "cooldown": 900,
   "half_open": 21600
@@ -95,8 +102,9 @@ remotePort = 18765
 ```
 
 - 也可用 `"mode": "ssh", "host": "127.0.0.1", "port": 2222` 替换前两项，仅验证 SSH banner。SSH 模式无法检查业务和心跳；HTTP 模式会核验状态码与 JSON，收到维护信号后持续暂停。
-- 全天接力配置连续失败 2 次即触发下一棒，连续成功 3 次才重置本次故障计数。每次 POST 前先持久化计数并 `fsync`，超时和拒绝同样占用额度。
-- 全局冷却 900 秒（15 分钟），滚动 24 小时最多 45 次（正常 7×24 接力约 30 次/天，预留约 15 次异常自愈余量）。单次故障尝试 3 次后熔断，持续故障每隔 6 小时允许半开试探一次，仍受冷却与预算限制。
+- 连续失败 2 次触发下一棒，连续成功 3 次（约 60 秒）才清零本次故障的尝试次数。恢复后若状态未变化，健康探测跳过 `state.json` 写入。过期记录仍会清理，每次 POST 前仍会持久化计数并 `fsync`。
+- 默认探测超时 5 秒，Webhook 请求超时 8 秒，systemd 限制每次执行为 15 秒。超时和拒绝同样占用额度。
+- 全局冷却 900 秒（15 分钟），滚动 24 小时最多 45 次（正常接力约 31 次/天，预留约 14 次异常自愈余量）。单次故障尝试 3 次后熔断，持续故障每隔 6 小时允许半开试探一次，仍受冷却与预算限制。
 - HTTP 401/403 立即熔断，修正密钥后执行 `--reset` 解除。恢复与 `--reset` 均保留冷却和预算记录。
 - 省略配置时，脚本默认连续失败 3 次、每日预算 6 次、普通熔断后不自动重试。默认状态目录 `~/.local/state/bot-keepalive` 权限为 `0700`；状态文件损坏时会停止发送，请保留并排查原记录。
 
@@ -110,23 +118,33 @@ curl -i http://127.0.0.1:18765/health
 /usr/local/bin/watchdog.py --config /root/.bot-watchdog.json --dry-run
 ```
 
-3. 确认链路通畅后，将 [全天巡检文件](skills/bot-keepalive/bot-keepalive.cron) 安装到 VPS 的 `/etc/cron.d/bot-keepalive`（root 所有，`0644`）。删除同一任务的旧定时条目，勿重复添加到用户 crontab：
+3. 在 VPS 上以 root 身份安装 [service](skills/bot-keepalive/bot-keepalive-watchdog.service) 和 [timer](skills/bot-keepalive/bot-keepalive-watchdog.timer)。启用 timer 前先移除旧 cron，并确认用户 crontab 中没有相同任务。只需启用 timer。
 
-```cron
-CRON_TZ=Asia/Shanghai
-TZ=Asia/Shanghai
-* * * * * root /usr/local/bin/watchdog.py --config /root/.bot-watchdog.json --log >/dev/null
+```sh
+install -m 0644 skills/bot-keepalive/bot-keepalive-watchdog.service /etc/systemd/system/
+install -m 0644 skills/bot-keepalive/bot-keepalive-watchdog.timer /etc/systemd/system/
+systemctl daemon-reload
+rm -f /etc/cron.d/bot-keepalive
+systemctl enable --now bot-keepalive-watchdog.timer
+systemctl list-timers bot-keepalive-watchdog.timer
 ```
 
-- 启用 cron 后约 2 分钟内，VPS 会自动触发第一棒 Webhook（日志出现 `debounce` → `HTTP 200`）；云电脑随后进入 `keepalive.py wait`，`status` 变为全部 `healthy`（`ok: true`），VPS 探活恢复 `up`。
-- 第 46 分钟 `--release` 释放后，观察约 2 分钟内 VPS 再次触发 `HTTP 200`、云电脑拉起下一棒新 `wait` 且业务隧道零断连，即完成全闭环验收。
+4. 等待约 1 分钟后检查调度和探测结果。timer 在每分钟的 `:00`、`:20`、`:40` 触发，精度 1 秒，无随机延迟。
+
+```sh
+journalctl -u bot-keepalive-watchdog.service --since '1 minute ago' --no-pager
+/usr/local/bin/watchdog.py --config /root/.bot-watchdog.json --dry-run
+```
+
+- 已有健康 watcher 时，预期输出 `dry-run up`，`watchdog.log` 无新增记录。连续 3 次健康探测后，状态目录内 `state.json` 的 `fail` 和 `attempts` 均为 0。
+- 首次启动或第 46 分钟 `--release` 后，若无冷却、熔断和预算限制，预期约 20–40 秒内 VPS 发出 POST（日志依次出现 `debounce`、`HTTP 200`）。完整交班从释放心跳算到下一棒进入 `wait`，目标约 30–50 秒。实际耗时还取决于网络和 Routine 启动速度，验收时同时检查业务隧道是否保持连接。
 - `--log` 仅在状态目录内向 `watchdog.log` 追加带时区的时间和非 `up` 结果（如 `debounce`、`HTTP 200`、`cooldown`），不记录 URL、密钥或响应正文。单文件上限 64 KiB，保留一份 `watchdog.log.1`，权限均为 `0600`。
 
 ## 5. 计划停机与恢复
 
 - **停机**：先在 VPS 执行 `/usr/local/bin/watchdog.py --config /root/.bot-watchdog.json --pause --log`，再在云电脑执行 `python3 ~/.keepalive/keepalive.py stop`。`frpc` 退出后，VPS 无法通过断开的链路识别计划停机。
 - `stop` 会写入维护标记，停止受管 `wrapper`、`frpc` 与 `guard`（独立 job 由任务所有者管理）。此时 `ensure` 不拉起进程，`wait` 返回 `DONE`。若输出包含 `stop_failed`，请检查列出的进程。
-- **恢复**：云电脑执行 `python3 ~/.keepalive/keepalive.py resume`，确认本地服务正常后，再在 VPS 执行 `/usr/local/bin/watchdog.py --config /root/.bot-watchdog.json --resume --log`。约 2 分钟内 VPS cron 会自动触发下一棒 Webhook 接管保活，无需手动发消息。
-- **可选夜间休眠**：全天运行时省略 `quiet_hours` 和 `quiet_tz_offset`，VPS 仅保留每分钟探活。如需夜间休眠，云电脑仍支持 `"quiet_hours": ["00:00", "06:55"]` 与 `"quiet_tz_offset": 480`（UTC+8，含起点、不含终点）；维护信号会让 VPS 保持暂停，使用该选项时需另行安排恢复并避免与巡检在同一分钟执行。
+- **恢复**时在云电脑执行 `python3 ~/.keepalive/keepalive.py resume`，确认本地服务正常后，再在 VPS 执行 `/usr/local/bin/watchdog.py --config /root/.bot-watchdog.json --resume --log`。timer 恢复每 20 秒探测，满足触发条件后自动接棒。
+- **可选夜间休眠**。全天运行时省略 `quiet_hours` 和 `quiet_tz_offset`。如需夜间休眠，云电脑仍支持 `"quiet_hours": ["00:00", "06:55"]` 与 `"quiet_tz_offset": 480`（UTC+8，含起点、不含终点）。维护信号会让 VPS 持续暂停探测，需在休眠时段结束后另行安排恢复。
 
 在仓库根目录执行 `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v` 可运行全部离线回归测试。采用 [MIT 许可证](LICENSE)。

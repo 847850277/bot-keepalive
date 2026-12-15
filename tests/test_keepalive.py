@@ -1,6 +1,7 @@
 """Offline regressions using local child processes, byte streams and temporary files."""
 import fcntl
 from concurrent.futures import ThreadPoolExecutor
+from configparser import ConfigParser
 from contextlib import nullcontext
 import http.client
 import io
@@ -50,8 +51,9 @@ class WatchdogTests(Case):
                             webhook_url="https://webhook.invalid/private-path", key="private-key")
         self.configure(**self.options)
 
-    def tick(self, minute, probe="down", reply=202, mode=None, log=False):
-        with patch.object(wd, "probe", return_value=probe), patch.object(wd.time, "time", return_value=START + minute * 60):
+    def tick(self, minute, probe="down", reply=202, mode=None, log=False, *, seconds=0):
+        now = START + minute * 60 + seconds
+        with patch.object(wd, "probe", return_value=probe), patch.object(wd.time, "time", return_value=now):
             with patch.object(wd, "request") as post:
                 if isinstance(reply, BaseException):
                     post.side_effect = reply
@@ -151,12 +153,48 @@ class WatchdogTests(Case):
         self.assertEqual(self.tick(30), "HTTP 202")
         self.assertEqual(self.tick(60), "budget")
 
-    def test_all_day_cron_and_six_hour_retry(self):
-        cron = (SCRIPTS.parent / "bot-keepalive.cron").read_text().splitlines()
-        self.assertIn("CRON_TZ=Asia/Shanghai", cron)
-        jobs = [line.split() for line in cron if line and not line.startswith(("#", "TZ=", "CRON_TZ="))]
-        self.assertEqual(jobs, [["*"] * 5 + ["root", "/usr/local/bin/watchdog.py", "--config",
-                                             "/root/.bot-watchdog.json", "--log", ">/dev/null"]])
+    def test_systemd_watchdog_units(self):
+        def unit(suffix):
+            config = ConfigParser(interpolation=None)
+            config.optionxform = str
+            config.read_string((SCRIPTS.parent / f"bot-keepalive-watchdog.{suffix}").read_text())
+            return config
+
+        timer = unit("timer")
+        self.assertEqual(timer["Timer"]["OnCalendar"], "*:*:00,20,40")
+        self.assertEqual(timer["Timer"]["AccuracySec"], "1s")
+        self.assertEqual(timer["Timer"]["RandomizedDelaySec"], "0")
+        self.assertEqual(timer["Timer"]["Unit"], "bot-keepalive-watchdog.service")
+        self.assertEqual(timer["Install"]["WantedBy"], "timers.target")
+        service = unit("service")["Service"]
+        self.assertEqual(service["Type"], "oneshot")
+        self.assertEqual(service["User"], "root")
+        self.assertEqual(service["Environment"], "TZ=Asia/Shanghai")
+        self.assertEqual(service["ExecStart"].split(), ["/usr/local/bin/watchdog.py", "--config",
+                                                       "/root/.bot-watchdog.json", "--log"])
+        self.assertEqual(service["TimeoutStartSec"], "15s")
+        self.assertLess(wd.LIMITS["timeout"] + wd.POST_TIMEOUT, int(service["TimeoutStartSec"][:-1]))
+        self.assertEqual(service["StandardOutput"], "null")
+        self.assertEqual(service["StandardError"], "journal")
+
+    def test_twenty_second_handoff_and_steady_recovery(self):
+        self.configure(**self.options, fail_threshold=2)
+        self.assertEqual(self.tick(0), "debounce")
+        self.assertEqual(self.tick(0, seconds=20), "HTTP 202")
+        self.assertEqual(self.tick(0, "up", seconds=40), "up")
+        self.assertEqual(self.tick(1, "up"), "up")
+        self.assertEqual(self.state()["attempts"], 1)
+        self.assertEqual(self.tick(1, "up", seconds=20), "up")
+        state = self.state()
+        self.assertEqual((state["fail"], state["attempts"], state["success"]), (0, 0, 3))
+        self.assertEqual(state["history"], [START + 20])
+        with patch.object(wd.tempfile, "NamedTemporaryFile", side_effect=AssertionError):
+            self.assertEqual(self.tick(1, "up", seconds=40), "up")
+            self.assertEqual(self.tick(1440, "up"), "up")
+        self.assertEqual(self.tick(1440, "up", seconds=20), "up")
+        self.assertEqual(self.state()["history"], [])
+
+    def test_all_day_six_hour_retry(self):
         self.configure(**self.options, fail_threshold=2, budget=45, cooldown=900, half_open=21600)
         self.assertEqual(self.tick(0), "debounce")
         for minute in (1, 16, 31):
