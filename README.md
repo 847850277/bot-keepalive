@@ -1,6 +1,6 @@
 # bot-keepalive
 
-Grok Bot 云电脑上的一个 watcher 通过前台等待保持会话活跃。主会话负责接力。
+Grok Bot 云电脑上的专用空白保活会话直接在前台循环执行 `keepalive.py wait` 维持会话活跃（**不起后台子代理**，避免平台每 10 分钟强制唤醒主会话白烧额度）。
 本机 guard 每 12 秒检查一次 wrapper、frpc 和可选的业务隧道，单次自愈限时 9 秒。
 外网 VPS 每分钟通过 frps 读取 guard 的 `/health`。持续故障才向 Grok Bot 的 Webhook 发送 POST。
 Routine 运行一次 `ensure`，需要主会话介入时调用 `WakeParent`。两端巡检脚本本身不消耗模型额度。
@@ -53,10 +53,10 @@ remotePort = 18765
 
 ## 2. 主会话和 Webhook
 
-在专用主会话启用技能，启动 watcher。创建仅由 Webhook 触发的 Routine，指令如下。
+在专用空白主会话启用技能，启动前台 `wait` 循环（不要在里面日常聊天）。创建仅由 Webhook 触发的 Routine，指令如下。
 
 > 执行 `python3 ~/.keepalive/keepalive.py ensure`。仅当 JSON 的 `action` 是 `WAKE_PARENT` 时，
-> 携带该行 JSON 调用 `WakeParent`。`NONE` 时静默退出。接力由主会话负责。
+> 携带该行 JSON 调用 `WakeParent`。`NONE` 时静默退出。
 
 从 Routine 获取 URL 和 Bearer key，直接写入 VPS 配置。避免把密钥放在命令行、聊天或仓库中。
 
