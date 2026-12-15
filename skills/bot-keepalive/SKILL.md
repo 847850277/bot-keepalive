@@ -1,21 +1,16 @@
 ---
 name: bot-keepalive
-description: Keep a Grok Bot cloud computer awake for registered services or jobs using a direct foreground wait loop (no background subagent).
+description: Keep a Grok Bot cloud computer awake via a stateless 46-minute foreground wait cycle triggered by an external VPS Webhook (no subagent, no WakeParent).
 ---
 
-# Dedicated keepalive session
+# Stateless 46-minute keepalive leg
 
-Use a dedicated blank bot chat. Work only in the foreground. Never spawn a subagent.
+Run only in the foreground. Never spawn a subagent. Never call `WakeParent`. Do not send chat messages or commentary.
 
-## On start or `WakeParent`
+## Procedure
 1. Run `python3 ~/.keepalive/keepalive.py ensure` once and read its single-line JSON.
-2. If `maintenance=true` or `watcher=healthy`, stop immediately without extra messages.
-3. If the watcher is missing or stale, start a fresh four-round cycle immediately.
+2. If `maintenance=true` or `watcher=healthy`, exit silently immediately.
+3. Rounds 1–3: run `python3 ~/.keepalive/keepalive.py wait` (`block_until_ms=760000`) once per round. On `RUNNING`, immediately run the next round. On `DONE`, exit silently immediately.
+4. Round 4 (final round): run `python3 ~/.keepalive/keepalive.py wait --seconds 600 --release` (`block_until_ms=640000`) once, then exit silently immediately so the external VPS watchdog triggers the next leg. Never start a fifth wait.
 
-## Foreground cycle (46 minutes of waiting)
-1. Rounds 1–3: run `python3 ~/.keepalive/keepalive.py wait --seconds 720` with `block_until_ms=760000` once per round. On `RUNNING`, immediately advance to the next round.
-2. Round 4: run `python3 ~/.keepalive/keepalive.py wait --seconds 600 --release` with `block_until_ms=640000` exactly once. End the turn silently. Leave the next handoff to the VPS and Routine. Never start a fifth wait.
-
-At any round, stop silently on `DONE` (including quiet hours, manual stop or another active waiter). Respect an earlier user deadline by shortening the last wait to the remaining seconds and using `--release`. Report a command error once and stop.
-
-Between waits, send no commentary and run no other commands or checks. Never trigger the webhook yourself.
+Respect an earlier user deadline by shortening the final wait to the remaining seconds with `--release`. Never trigger the webhook yourself.
